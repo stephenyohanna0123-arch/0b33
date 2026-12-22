@@ -28,6 +28,7 @@
 //! | `create_subscription_with_token` | [`crate::subscription::do_create_subscription_with_token`] |
 //! | `create_subscription_with_split` | [`crate::subscription::do_create_subscription`] + split setup |
 //! | `update_split_payees` | inline in `lib.rs` |
+//! | `update_subscription_interval` | [`crate::subscription::do_update_subscription_interval`] |
 //! | `get_split_payees` | [`crate::subscription::get_split_payees`] |
 //! | `deposit_funds` | [`crate::subscription::do_deposit_funds`] |
 //! | `deposit_funds_on_behalf` | [`crate::subscription::do_deposit_funds_on_behalf`] |
@@ -42,13 +43,14 @@
 //! | `schedule_cancel` | [`crate::subscription::do_schedule_cancel`] |
 //! | `unschedule_cancel` | [`crate::subscription::do_unschedule_cancel`] |
 //! | `set_auto_renew` | [`crate::subscription::do_set_auto_renew`] |
-//! | `set_subscription_expiration_ledger` | [`crate::subscription::do_set_subscription_expiration_ledger`] |
+//! | `set_subscription_expiry_ledger` | [`crate::subscription::do_set_subscription_expiration_ledger`] |
 //! | `pause_subscription` | [`crate::subscription::do_pause_subscription`] |
 //! | `resume_subscription` | [`crate::subscription::do_resume_subscription`] |
 //! | `cleanup_subscription` | [`crate::subscription::do_cleanup_subscription`] |
 //! | `initiate_transfer` | [`crate::subscription::do_initiate_transfer`] |
 //! | `accept_transfer` | [`crate::subscription::do_accept_transfer`] |
 //! | `veto_transfer` | [`crate::subscription::do_veto_transfer`] |
+//! | `transfer_subscription` | [`crate::subscription::do_transfer_subscription`] |
 //! | `bulk_pause_subscriptions` | [`crate::subscription::do_bulk_pause_subscriptions`] |
 //! | `bulk_cancel_subscriptions` | [`crate::subscription::do_bulk_cancel_subscriptions`] |
 //! | `bulk_deposit_funds` | [`crate::subscription::do_bulk_deposit_funds`] |
@@ -78,7 +80,7 @@
 //! ## Charging
 //! | Entrypoint | Delegate |
 //! |---|---|
-//! | `charge_subscription` | [`crate::charge_core::charge_one`] |
+//! | `charge_subscription` | [`crate::charge_core::charge_one`] (rejects with `Error::MerchantBlocked` if the merchant is blocklisted) |
 //! | `charge_usage` | [`crate::charge_core::charge_usage_one`] |
 //! | `charge_usage_with_reference` | [`crate::charge_core::charge_usage_one`] |
 //! | `charge_one_off` | [`crate::subscription::do_charge_one_off`] |
@@ -98,6 +100,8 @@
 //! |---|---|
 //! | `set_subscriber_credit_limit` | [`crate::subscription::do_set_subscriber_credit_limit`] |
 //! | `get_subscriber_credit_limit` | [`crate::subscription::get_subscriber_credit_limit`] |
+//! | `list_credit_limits` | [`crate::queries::list_credit_limits`] |
+//! | `list_credit_limits_paginated` | [`crate::queries::list_credit_limits_paginated`] |
 //! | `set_subscriber_active_cap` | [`crate::subscription::do_set_subscriber_active_cap`] |
 //! | `get_subscriber_active_cap` | [`crate::subscription::get_subscriber_active_cap`] |
 //! | `get_subscriber_active_count` | [`crate::subscription::get_subscriber_active_count`] |
@@ -107,17 +111,21 @@
 //! | `set_merchant_cap_default` | [`crate::subscription::do_set_merchant_cap_default`] |
 //! | `get_merchant_cap_default` | [`crate::subscription::get_merchant_cap_default`] |
 //! | `update_subscription_cap` | [`crate::subscription::do_update_subscription_cap`] |
+//! | `set_interval_spending_cap` | [`crate::subscription::do_set_interval_spending_cap`] |
 //!
 //! ## Queries
 //! | Entrypoint | Delegate |
 //! |---|---|
 //! | `get_subscription` | [`crate::queries::get_subscription`] |
+//! | `get_total_charged` | [`crate::queries::get_total_charged`] |
 //! | `estimate_topup_for_intervals` | [`crate::queries::estimate_topup_for_intervals`] |
 //! | `get_next_charge_info` | [`crate::queries::get_next_charge_info`] |
+//! | `get_subscriptions_by_subscriber` | [`crate::queries::get_subscriptions_by_subscriber`] |
 //! | `list_subscriptions_by_subscriber` | [`crate::queries::list_subscriptions_by_subscriber`] |
 //! | `get_cap_info` | [`crate::queries::get_cap_info`] |
 //! | `get_token_subscription_count` | [`crate::queries::get_token_subscription_count`] |
 //! | `get_subscriptions_by_token` | [`crate::queries::get_subscriptions_by_token`] |
+//! | `list_subscriptions_by_token` | [`crate::queries::list_subscriptions_by_token`] |
 //!
 //! ## Metadata
 //! | Entrypoint | Delegate |
@@ -155,7 +163,9 @@ pub use crate::metadata::{
 pub use crate::nonce::get_nonce;
 pub use crate::queries::{
     estimate_topup_for_intervals, get_cap_info, get_next_charge_info, get_subscription,
-    get_subscriptions_by_token, get_token_subscription_count, list_subscriptions_by_subscriber,
+    get_subscriptions_by_subscriber, get_subscriptions_by_token, get_token_subscription_count,
+    get_total_charged, list_credit_limits, list_credit_limits_paginated,
+    list_subscriptions_by_subscriber, list_subscriptions_by_token,
     get_plan_max_active_subs,
 };
 pub use crate::subscription::{
@@ -168,10 +178,11 @@ pub use crate::subscription::{
     do_initiate_transfer, do_migrate_subscription_to_plan, do_partial_refund,
     do_pause_subscription, do_request_emergency_withdraw, do_resume_subscription,
     do_revoke_delegated_payer, do_schedule_cancel, do_set_auto_renew,
-    do_set_global_cap_default, do_set_merchant_cap_default, do_set_merchant_max_subs,
-    do_set_plan_max_active_subs, do_set_subscriber_active_cap, do_set_subscriber_credit_limit,
-    do_set_subscription_expiration_ledger, do_unschedule_cancel, do_update_plan_template,
-    do_update_subscription_cap, do_veto_transfer, do_withdraw_subscriber_funds,
+    do_set_global_cap_default, do_set_interval_spending_cap, do_set_merchant_cap_default,
+    do_set_merchant_max_subs, do_set_plan_max_active_subs, do_set_subscriber_active_cap,
+    do_set_subscriber_credit_limit, do_set_subscription_expiration_ledger, do_transfer_subscription,
+    do_unschedule_cancel, do_update_plan_template, do_update_subscription_cap,
+    do_update_subscription_interval, do_veto_transfer, do_withdraw_subscriber_funds,
     get_global_cap_default, get_merchant_cap_default, get_plan_template,
     get_split_payees, get_subscriber_active_cap, get_subscriber_active_count,
     get_subscriber_credit_limit, get_subscriber_exposure, write_split_payees,

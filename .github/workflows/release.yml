@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build WASM and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build subscription_vault WASM (release)
+        run: cargo build --release --target wasm32-unknown-unknown -p subscription_vault
+
+      - name: Prepare WASM artifact
+        run: |
+          mkdir -p dist
+          cp target/wasm32-unknown-unknown/release/subscription_vault.wasm dist/subscription_vault.wasm
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/subscription_vault.wasm --clobber
+          else
+            gh release create "$TAG_NAME" dist/subscription_vault.wasm \
+              --title "$TAG_NAME" \
+              --generate-notes
+          fi

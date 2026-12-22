@@ -94,15 +94,23 @@ CLEANUP_CONTAINER=false
 ALLOW_PROTOCOL_MISMATCH=false
 
 # ── Cleanup trap ────────────────────────────────────────────────────────────
+# Stops and removes the quickstart container we started, on any exit path
+# (success, error, or signal). Idempotent: safe to run more than once and
+# safe when the container was never created or has already been removed.
 cleanup() {
     if [ "${CLEANUP_CONTAINER}" = "true" ]; then
-        info "Cleaning up container '${NETWORK_CONTAINER}' ..."
-        docker stop "${NETWORK_CONTAINER}" 2>/dev/null || true
-        docker rm "${NETWORK_CONTAINER}" 2>/dev/null || true
-        ok "Container stopped and removed."
+        CLEANUP_CONTAINER=false
+        if docker inspect "${NETWORK_CONTAINER}" >/dev/null 2>&1; then
+            info "Cleaning up container '${NETWORK_CONTAINER}' ..."
+            docker stop "${NETWORK_CONTAINER}" >/dev/null 2>&1 || true
+            docker rm "${NETWORK_CONTAINER}" >/dev/null 2>&1 || true
+            ok "Container stopped and removed."
+        fi
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # ── Help ────────────────────────────────────────────────────────────────────
 usage() {
@@ -412,6 +420,10 @@ ensure_network() {
 
     info "Starting Stellar quickstart container (detached)..."
     info "  image: ${QUICKSTART_IMAGE}"
+    # Mark the container as ours *before* starting it so the EXIT trap cleans
+    # it up even if `docker run` fails partway through (e.g. after creating a
+    # stopped container) or any later command aborts the script.
+    CLEANUP_CONTAINER=true
     # shellcheck disable=SC2086
     run docker run -d \
         --name "${NETWORK_CONTAINER}" \
@@ -419,9 +431,6 @@ ensure_network() {
         "${QUICKSTART_IMAGE}" \
         --standalone \
         --enable-soroban
-
-    # Track that we started it so cleanup trap stops it
-    CLEANUP_CONTAINER=true
 
     wait_for_rpc 60
     verify_protocol_version

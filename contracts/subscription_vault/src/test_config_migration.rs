@@ -581,3 +581,240 @@ fn test_migrate_from_version_zero_proceeds() {
         assert!(!env.storage().instance().has(&DataKey::SchemaVersion));
     });
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// kyc_required Global Flag Migration
+//
+// When the `kyc_required` global flag is introduced, existing deployments have
+// no `KycRequired` key in storage. These tests verify the one-time migration
+// entrypoint (`init_kyc_required`) and the versioned `migrate` path initialize
+// the flag to `false`, that reads work afterwards, that re-running is an
+// idempotent no-op, and that unknown/downgrade versions are rejected.
+// ══════════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn test_kyc_required_absent_before_migration() {
+    let env = Env::default();
+    let contract_id = env.register(crate::SubscriptionVault, ());
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    // Pre-migration state: no KycRequired key anywhere.
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        storage.persistent().set(&DataKey::SchemaVersion, &3u32);
+        storage.persistent().set(&DataKey::Admin, &admin);
+        storage.persistent().set(&DataKey::Token, &token);
+        assert!(!storage.persistent().has(&DataKey::KycRequired));
+        assert!(!storage.instance().has(&DataKey::KycRequired));
+    });
+}
+
+#[test]
+fn test_init_kyc_required_sets_flag_false_and_reads_correctly() {
+    let env = Env::default();
+    let contract_id = env.register(crate::SubscriptionVault, ());
+    let client = crate::SubscriptionVaultClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        storage.persistent().set(&DataKey::SchemaVersion, &3u32);
+        storage.persistent().set(&DataKey::Admin, &admin);
+        storage.persistent().set(&DataKey::Token, &token);
+    });
+
+    env.mock_all_auths();
+
+    // One-time migration entrypoint initializes the flag to false.
+    client.init_kyc_required(&admin);
+
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        assert_eq!(
+            storage.persistent().get::<_, bool>(&DataKey::KycRequired),
+            Some(false)
+        );
+        assert!(!storage.instance().has(&DataKey::KycRequired));
+    });
+
+    // Reads correctly through the public getter.
+    assert!(!client.get_kyc_required());
+}
+
+#[test]
+fn test_init_kyc_required_is_idempotent_noop() {
+    let env = Env::default();
+    let contract_id = env.register(crate::SubscriptionVault, ());
+    let client = crate::SubscriptionVaultClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        storage.persistent().set(&DataKey::SchemaVersion, &3u32);
+        storage.persistent().set(&DataKey::Admin, &admin);
+        storage.persistent().set(&DataKey::Token, &token);
+    });
+
+    env.mock_all_auths();
+
+    client.init_kyc_required(&admin);
+    assert!(!client.get_kyc_required());
+
+    // Flip the flag to true, then re-run the migration: it must be a no-op
+    // and must not clobber the existing value.
+    client.set_kyc_required(&admin, &true);
+    assert!(client.get_kyc_required());
+
+    client.init_kyc_required(&admin);
+
+    env.as_contract(&contract_id, || {
+        assert_eq!(
+            env.storage().persistent().get::<_, bool>(&DataKey::KycRequired),
+            Some(true)
+        );
+    });
+    assert!(client.get_kyc_required());
+}
+
+#[test]
+fn test_migrate_initializes_kyc_required_flag() {
+    let env = Env::default();
+    let contract_id = env.register(crate::SubscriptionVault, ());
+    let client = crate::SubscriptionVaultClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+    let min_topup = 1_000_000i128;
+
+    // Simulate a v2 deployment that predates the kyc_required flag.
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        storage.instance().set(&DataKey::SchemaVersion, &2u32);
+        storage.instance().set(&DataKey::Token, &token);
+        storage.instance().set(&DataKey::Admin, &admin);
+        storage.instance().set(&DataKey::MinTopup, &min_topup);
+        assert!(!storage.persistent().has(&DataKey::KycRequired));
+        assert!(!storage.instance().has(&DataKey::KycRequired));
+    });
+
+    env.mock_all_auths();
+    client.migrate(&admin, &false);
+
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        assert_eq!(
+            storage.persistent().get::<_, u32>(&DataKey::SchemaVersion),
+            Some(3u32)
+        );
+        assert_eq!(
+            storage.persistent().get::<_, bool>(&DataKey::KycRequired),
+            Some(false)
+        );
+        assert!(!storage.instance().has(&DataKey::KycRequired));
+    });
+
+    assert!(!client.get_kyc_required());
+}
+
+#[test]
+fn test_migrate_kyc_required_idempotent_and_preserves_value() {
+    let env = Env::default();
+    let contract_id = env.register(crate::SubscriptionVault, ());
+    let client = crate::SubscriptionVaultClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        storage.instance().set(&DataKey::SchemaVersion, &2u32);
+        storage.instance().set(&DataKey::Token, &token);
+        storage.instance().set(&DataKey::Admin, &admin);
+    });
+
+    env.mock_all_auths();
+    client.migrate(&admin, &false);
+    assert!(!client.get_kyc_required());
+
+    // Re-running migrate at the current version is a safe no-op.
+    client.migrate(&admin, &false);
+
+    env.as_contract(&contract_id, || {
+        assert_eq!(
+            env.storage().persistent().get::<_, u32>(&DataKey::SchemaVersion),
+            Some(3u32)
+        );
+        assert_eq!(
+            env.storage().persistent().get::<_, bool>(&DataKey::KycRequired),
+            Some(false)
+        );
+    });
+
+    // An already-set flag is not overwritten by a repeated migration.
+    client.set_kyc_required(&admin, &true);
+    client.migrate(&admin, &false);
+    assert!(client.get_kyc_required());
+}
+
+#[test]
+fn test_kyc_required_migration_rejects_unknown_and_downgrade_versions() {
+    let env = Env::default();
+    let contract_id = env.register(crate::SubscriptionVault, ());
+    let client = crate::SubscriptionVaultClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let token = Address::generate(&env);
+
+    // Unknown (far above binary) version.
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        storage.persistent().set(&DataKey::SchemaVersion, &99u32);
+        storage.persistent().set(&DataKey::Admin, &admin);
+        storage.persistent().set(&DataKey::Token, &token);
+    });
+    env.mock_all_auths();
+
+    assert_eq!(
+        client.try_migrate(&admin, &false),
+        Err(Ok(Error::SchemaVersionMismatch))
+    );
+    assert_eq!(
+        client.try_migrate_config_to_persistent(&admin),
+        Err(Ok(Error::SchemaMigrationDowngrade))
+    );
+
+    // The flag must not have been created by a rejected migration.
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        assert_eq!(
+            storage.persistent().get::<_, u32>(&DataKey::SchemaVersion),
+            Some(99u32)
+        );
+        assert!(!storage.persistent().has(&DataKey::KycRequired));
+        assert!(!storage.instance().has(&DataKey::KycRequired));
+    });
+
+    // Downgrade attempt: state already at v3, older migration path rejected.
+    let env2 = Env::default();
+    let contract_id2 = env2.register(crate::SubscriptionVault, ());
+    let client2 = crate::SubscriptionVaultClient::new(&env2, &contract_id2);
+    let admin2 = Address::generate(&env2);
+
+    env2.as_contract(&contract_id2, || {
+        let storage = env2.storage();
+        storage.persistent().set(&DataKey::SchemaVersion, &3u32);
+        storage.persistent().set(&DataKey::Admin, &admin2);
+    });
+    env2.mock_all_auths();
+
+    assert_eq!(
+        client2.try_migrate_config_to_persistent(&admin2),
+        Err(Ok(Error::SchemaMigrationDowngrade))
+    );
+    env2.as_contract(&contract_id2, || {
+        assert_eq!(
+            env2.storage().persistent().get::<_, u32>(&DataKey::SchemaVersion),
+            Some(3u32)
+        );
+    });
+}

@@ -317,4 +317,139 @@ mod tests {
             "usage charge: merchant net should reflect override fee"
         );
     }
+
+    // ── KYC & blocklist tests ─────────────────────────────────────────────────
+
+    /// `is_kyc_required` defaults to false and tracks the admin-set flag.
+    #[test]
+    fn test_is_kyc_required_tracks_flag() {
+        let t = TestEnv::default();
+        assert!(
+            !t.client.is_kyc_required(),
+            "kyc_required should default to false"
+        );
+
+        t.client.set_kyc_required(&t.admin, &true);
+        assert!(
+            t.client.is_kyc_required(),
+            "kyc_required should be true after admin enables it"
+        );
+
+        t.client.set_kyc_required(&t.admin, &false);
+        assert!(
+            !t.client.is_kyc_required(),
+            "kyc_required should be false after admin disables it"
+        );
+    }
+
+    /// Withdrawing merchant funds is allowed when kyc_required is false even
+    /// if the merchant has no KYC record.
+    #[test]
+    fn test_withdraw_merchant_funds_allowed_when_kyc_not_required() {
+        let t = TestEnv::default();
+        let merchant = make_merchant(&t);
+        t.client.set_kyc_required(&t.admin, &false);
+
+        let result = t.client.try_withdraw_merchant_funds(
+            &merchant,
+            &t.token,
+            &1_000i128,
+            &merchant,
+        );
+        assert!(
+            result.is_ok(),
+            "withdraw should succeed when kyc_required is false"
+        );
+    }
+
+    /// Withdrawing merchant funds is rejected with Forbidden when kyc_required
+    /// is true and the merchant has no KYC record.
+    #[test]
+    fn test_withdraw_merchant_funds_rejected_without_kyc() {
+        let t = TestEnv::default();
+        let merchant = make_merchant(&t);
+        t.client.set_kyc_required(&t.admin, &true);
+
+        let result = t.client.try_withdraw_merchant_funds(
+            &merchant,
+            &t.token,
+            &1_000i128,
+            &merchant,
+        );
+        assert_eq!(
+            result,
+            Err(Ok(crate::types::Error::Forbidden)),
+            "withdraw must be Forbidden when kyc_required is true and KYC is missing"
+        );
+    }
+
+    /// Withdrawing merchant funds succeeds when kyc_required is true and the
+    /// merchant has a KYC record.
+    #[test]
+    fn test_withdraw_merchant_funds_allowed_with_kyc() {
+        let t = TestEnv::default();
+        let merchant = make_merchant(&t);
+        t.client.set_kyc_required(&t.admin, &true);
+        t.client.set_merchant_kyc(
+            &merchant,
+            &String::from_str(&t.env, "kyc-ref-1"),
+            &true,
+        );
+
+        let result = t.client.try_withdraw_merchant_funds(
+            &merchant,
+            &t.token,
+            &1_000i128,
+            &merchant,
+        );
+        assert!(
+            result.is_ok(),
+            "withdraw should succeed when kyc_required is true and KYC is present"
+        );
+    }
+
+    /// A blocklisted merchant cannot create new subscriptions.
+    #[test]
+    fn test_create_subscription_blocked_merchant_rejected() {
+        let t = TestEnv::default();
+        let merchant = make_merchant(&t);
+        t.client.blocklist_merchant(&t.admin, &merchant);
+
+        let subscriber = Address::generate(&t.env);
+        let result = t.client.try_create_subscription(
+            &subscriber,
+            &merchant,
+            &CHARGE_AMOUNT,
+            &INTERVAL,
+            &false,
+            &None::<i128>,
+            &None::<u64>,
+        );
+        assert!(
+            result.is_err(),
+            "blocklisted merchant must not be able to create subscriptions"
+        );
+    }
+
+    /// A non-blocklisted merchant can create subscriptions normally.
+    #[test]
+    fn test_create_subscription_non_blocked_merchant_allowed() {
+        let t = TestEnv::default();
+        let merchant = make_merchant(&t);
+
+        let subscriber = Address::generate(&t.env);
+        let result = t.client.try_create_subscription(
+            &subscriber,
+            &merchant,
+            &CHARGE_AMOUNT,
+            &INTERVAL,
+            &false,
+            &None::<i128>,
+            &None::<u64>,
+        );
+        assert!(
+            result.is_ok(),
+            "non-blocklisted merchant should be able to create subscriptions"
+        );
+    }
 }

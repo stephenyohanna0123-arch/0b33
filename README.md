@@ -40,12 +40,14 @@ A single Soroban contract that implements a **prepaid subscription vault** for r
 | `create_subscription` | `create_subscription(env: Env, subscriber: Address, merchant: Address, amount: i128, interval_seconds: u64, expiration: Option<u64>, usage_enabled: bool) -> u32` | subscriber | [lifecycle](docs/subscription_lifecycle.md) |
 | `deposit_funds` | `deposit_funds(env: Env, subscription_id: u32, subscriber: Address, amount: i128)` | subscriber | [lifecycle](docs/subscription_lifecycle.md) |
 | `charge_subscription` | `charge_subscription(env: Env, subscription_id: u32)` | admin | [lifecycle](docs/subscription_lifecycle.md) |
-| `batch_charge` | `batch_charge(env: Env, subscription_ids: Vec<u32>) -> BatchChargeResult` | admin | [lifecycle](docs/subscription_lifecycle.md) |
+| `batch_charge` | `batch_charge(env: Env, subscription_ids: Vec<u32>, idem_keys: Option<Vec<BytesN<32>>>, nonce: u64) -> Vec<BatchChargeResult>` | admin | [batch_charge](docs/batch_charge.md) |
 | `cancel_subscription` | `cancel_subscription(env: Env, subscription_id: u32, authorizer: Address)` | subscriber or merchant | [lifecycle](docs/subscription_lifecycle.md) |
 | `pause_subscription` | `pause_subscription(env: Env, subscription_id: u32, authorizer: Address)` | subscriber or merchant | [lifecycle](docs/subscription_lifecycle.md) |
 | `resume_subscription` | `resume_subscription(env: Env, subscription_id: u32, authorizer: Address)` | subscriber or merchant | [lifecycle](docs/subscription_lifecycle.md) |
 | `withdraw_merchant_funds` | `withdraw_merchant_funds(env: Env, merchant: Address, amount: i128)` | merchant | [lifecycle](docs/subscription_lifecycle.md) |
+| `withdraw_merchant_funds_for_token` | `withdraw_merchant_funds_for_token(env: Env, merchant: Address, token: Address, amount: i128)` | merchant | [withdrawals](docs/withdrawals.md) |
 | `get_subscription` | `get_subscription(env: Env, subscription_id: u32) -> Subscription` | — | — |
+| `get_min_topup` | `get_min_topup(env: Env) -> i128` | — | — |
 
 **Types:**
 
@@ -135,6 +137,8 @@ cargo test
 
 From the repo root, this builds the workspace and runs the contract unit tests (including `subscription_vault` tests in `contracts/subscription_vault/src/test.rs`).
 
+> **Canonical test runner:** `cargo test` is the single supported way to run the test suite. There is no `run_test.sh` script in this repository — if you see one referenced elsewhere, it is stale. See [`scripts/README.md`](scripts/README.md) for the full index of helper scripts.
+
 ### 5. (Optional) Build contract WASM
 
 ```bash
@@ -145,8 +149,9 @@ This produces the WASM under `target/` for deployment to Stellar (e.g. testnet/m
 
 ### 6. Install Git hooks
 
-Set up the repository pre-commit hook to enforce code formatting and linting
-on staged files before every commit:
+Set up the repository pre-commit hook to enforce formatting and linting for
+staged Rust files, and dependency policy for staged Cargo manifests/lockfiles
+or `deny.toml` changes:
 
 ```bash
 ./scripts/install_git_hooks.sh
@@ -163,6 +168,7 @@ After installation, every `git commit` automatically runs:
 |-------|---------|-------|
 | Formatting | `cargo fmt --check` | staged `.rs` files only |
 | Linting | `cargo clippy --all-targets -- -D warnings` | full workspace |
+| Dependency policy | `cargo deny check` | when Cargo manifests/lockfile or `deny.toml` are staged |
 
 **Bypass options:**
 
@@ -188,11 +194,12 @@ SKIP_PRE_COMMIT=1 git commit        # env-var bypass, prints a warning to stderr
 | Task | Command |
 |------|--------|
 | Build workspace | `cargo build` |
-| Run tests | `cargo test` |
+| Run tests (canonical) | `cargo test` |
 | Build contract WASM | `soroban contract build` |
 | Install Git hooks | `./scripts/install_git_hooks.sh` |
 | Verify hook installation | `./scripts/install_git_hooks.sh --check` |
 | One-command local deploy | `./scripts/deploy_local.sh` |
+| Optional Stellar testnet integration | `RUN_STELLAR_TESTNET_INTEGRATION=1 ./scripts/testnet_integration.sh` |
 | Run with Soroban CLI (e.g. testnet) | See [Stellar docs](https://developers.stellar.org/docs/tools/soroban-cli) for `soroban contract deploy` and `invoke`. |
 
 ### One-command local deployment
@@ -213,6 +220,20 @@ building the contract, starting a local Soroban network (via Docker
 The script creates three test identities (`admin`, `subscriber`, `merchant`),
 wraps the native Stellar asset as a test token, and validates the deployment
 by creating, funding, and charging a subscription.
+
+The testnet integration script is intentionally opt-in because it creates
+testnet accounts and submits transactions. It creates fresh CLI identities,
+funds them through Friendbot, deploys and initializes a fresh vault using the
+testnet native-asset contract, then creates, funds, charges, withdraws, and
+cancels a subscription. Install the Stellar CLI and the
+`wasm32-unknown-unknown` Rust target first. The generated identities remain in
+the local CLI keystore, and the deployed testnet contract remains on-chain.
+
+```bash
+# Default execution is a no-op; network operations require explicit opt-in.
+./scripts/testnet_integration.sh
+RUN_STELLAR_TESTNET_INTEGRATION=1 ./scripts/testnet_integration.sh
+```
 
 ### Error table generation
 
@@ -267,6 +288,20 @@ We welcome contributions from the community. Here’s how to get started and how
 - **Soroban**: Use `Env` for storage and auth; keep contract functions narrow and well-documented.
 - **Security**: Any change that touches auth, token transfers, or admin rights will get extra review. When in doubt, open an issue first.
 
+### Oracle governance and security
+
+The contract implements **oracle-gated governance** to prevent price-manipulation attacks:
+
+- **Oracle address changes require quorum-based governance approval** via `submit_proposal(ProposalKind::SetOracleConfig, ...)` and guardian voting, not immediate admin action. A malicious admin cannot redirect price feeds without a 2+ day timelock and supermajority (67%) guardian support.
+- **Other oracle parameters** (max_age, pricing kind, deviation threshold) can be updated via direct admin call with the standard 6-hour CONFIG_COOLDOWN, since they do not expose the contract to price manipulation.
+- The governance system enforces a minimum 2-day timelock (`MIN_TIMELOCK_DELAY`) and 67% quorum (`MIN_QUORUM_BPS`) on all SetOracleConfig proposals.
+
+When modifying oracle-related code, ensure:
+1. Oracle address changes go through `submit_proposal` + `execute_proposal`, never direct admin updates.
+2. Non-address oracle config updates use the cooldown-protected path (`set_oracle_config_except_address`).
+3. All new oracle proposal types are added to the `ProposalKind` enum and validated in `validate_proposal_config`.
+4. Tests confirm that oracle address changes are rejected with `Error::GovernanceRequired` when attempted via direct admin call.
+
 ### Getting help
 
 - **Questions**: Open a [GitHub Discussion](https://github.com/YOUR_ORG/0b33/discussions) or an issue with the “question” label.
@@ -306,4 +341,15 @@ We expect all contributors and maintainers to be respectful and inclusive. By pa
 
 ## License
 
-See the [LICENSE](LICENSE) file in this repository (add one if not present). Contributions are accepted under the same license.
+This project is licensed under the **MIT License**. See the [LICENSE](LICENSE) file in this repository for the full text. Contributions are accepted under the same license.
+
+## Handsoff notes
+
+<!-- handsoff-issue-530 -->
+- #530: [#394] deposit_funds does not enforce MIN_TOPUP per individual deposit call
+
+<!-- handsoff-issue-531 -->
+- #531: [#395] EmergencyWithdrawIntent can be re-requested while previous intent is pending — cooldown reset exploit
+
+<!-- handsoff-issue-532 -->
+- #532: [#396] set_protocol_fee proposal does not validate the new fee value before creating the proposal

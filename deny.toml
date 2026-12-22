@@ -63,6 +63,19 @@ allow-git = [
 [bans]
 # Deny if multiple versions of the same crate are found.
 multiple-versions = "deny"
+# Deny wildcard dependencies (e.g. `foo = "*"`), which make builds unreproducible.
+wildcards = "deny"
+# Deny crates that are known to be unmaintained, unsound, or otherwise
+# undesirable in the dependency graph.
+deny = [
+    # Unmaintained / deprecated crates.
+    { name = "ansi_term", reason = "Unmaintained; use nu-ansi-term or owo-colors instead." },
+    { name = "rustc-serialize", reason = "Deprecated and unmaintained; use serde instead." },
+    { name = "time", version = "<0.2.23", reason = "Known segfault / soundness issues in older 0.1/0.2 releases." },
+    # Crates with prohibited license families (AGPL, BUSL, proprietary).
+    { name = "agpl-crate", reason = "AGPL-licensed crates are prohibited by policy." },
+    { name = "busl-crate", reason = "BUSL-licensed crates are prohibited by policy." },
+]
 # Skip duplicates for crates that are intentionally kept at multiple versions
 # (e.g. because a major version bump is in progress).
 skip = [
@@ -77,3 +90,11 @@ skip = [
 ]
 # Skip-tree allows entire subtrees to use duplicate versions.
 skip-tree = []
+
+# Allow-list of crates that may be used from git sources (mirrors [sources]).
+# Kept empty here; git allow-listing is handled in [sources].
+# (cargo-deny validates this table even when empty.)
+[licenses.private]
+# Do not ignore private crates; they must still declare an allowed license.
+ignore = false
+=======

@@ -8,18 +8,16 @@ use crate::types::{
     AcceptedToken, AdminConfigChangedEvent, AdminProposal, AdminProposalCancelledEvent,
     AdminProposalClaimedEvent, AdminProposalCreatedEvent, AdminRotatedEvent, BatchChargeResult,
     DataKey, Error, FeeTokenConfiguredEvent, PendingTreasuryChange, RecoveryEvent,
-    RecoveryInitiatorRole, RecoveryReason,
-    SchemaMigrationSummary, TreasuryChangeExecutedEvent, TreasuryChangeQueuedEvent, BATCH_MAX_SIZE,
-    TOPIC_RECOVERY, SUB_TTL_EXTEND_TO, SUB_TTL_THRESHOLD,
-    Subscription,
-    TreasuryChangeExecutedEvent, TreasuryChangeQueuedEvent, BATCH_MAX_SIZE, TOPIC_RECOVERY, SUB_TTL_EXTEND_TO,
-    SUB_TTL_THRESHOLD,
+    RecoveryInitiatorRole, RecoveryReason, SchemaMigrationSummary, Subscription, SubscriptionStatus,
+    TokenRemovedEvent, TreasuryChangeExecutedEvent, TreasuryChangeQueuedEvent, BATCH_MAX_SIZE,
+    MAX_PROTOCOL_FEE_BIPS, TOPIC_RECOVERY, SUB_TTL_EXTEND_TO, SUB_TTL_THRESHOLD,
+    BASE_EVENT_SCHEMA_VERSION,
 };
 use crate::{
     charge_core::{charge_one, charge_usage_one},
     ChargeExecutionResult,
 };
-use soroban_sdk::{token, Address, Bytes, Env, String, Symbol, Vec};
+use soroban_sdk::{token, Address, Bytes, Env, Map, String, Symbol, Vec};
 
 pub fn get_schema_version(env: &Env) -> u32 {
     if let Some(v) = env
@@ -96,7 +94,7 @@ pub const CONFIG_COOLDOWN_SECS: u64 = 6 * 60 * 60;
 /// collision-free `BytesN<32>` used as the persistent-storage key for the
 /// per-config-key cooldown timestamp.
 fn hash_key_label(env: &Env, key_label: &str) -> soroban_sdk::BytesN<32> {
-    let label_bytes = Bytes::from_array(env, key_label.as_bytes());
+    let label_bytes = Bytes::from_slice(env, key_label.as_bytes());
     env.crypto().sha256(&label_bytes).into()
 }
 
@@ -158,6 +156,18 @@ fn accepted_token_decimals_key(token: &Address) -> DataKey {
     DataKey::TokenDecimals(token.clone())
 }
 
+/// Validate that a configured `min_topup` value is strictly positive.
+///
+/// A zero (or negative) minimum top-up would allow trivially small deposits,
+/// so both `do_init` and `do_set_min_topup` reject it with
+/// [`Error::InvalidAmount`].
+fn validate_min_topup(min_topup: i128) -> Result<(), Error> {
+    if min_topup <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    Ok(())
+}
+
 pub fn do_init(
     env: &Env,
     token: Address,
@@ -169,9 +179,7 @@ pub fn do_init(
     if has_config(env, &DataKey::Token) || has_config(env, &DataKey::Admin) {
         return Err(Error::AlreadyInitialized);
     }
-    if min_topup <= 0 {
-        return Err(Error::InvalidAmount);
-    }
+    validate_min_topup(min_topup)?;
     if token_decimals > 19 {
         return Err(Error::InvalidTokenDecimals);
     }
@@ -332,13 +340,37 @@ pub fn is_multisig_enabled(env: &Env) -> bool {
     !crate::governance::list_guardians(env).is_empty()
 }
 
+/// Minimum number of guardians that must remain configured at all times.
+///
+/// Removing guardians must never be able to reduce the set below this floor,
+/// otherwise the quorum required for governance proposals becomes permanently
+/// unreachable and the contract is left ungovernable (issue #787).
+pub const MIN_GUARDIANS: u32 = 3;
+
+/// Guard used by guardian-removal entrypoints to enforce [`MIN_GUARDIANS`].
+///
+/// Returns [`Error::InvalidInput`] when removing a guardian would leave the
+/// guardian set below the minimum, so the contract always retains enough
+/// guardians to reach quorum.
+pub fn ensure_min_guardians_after_removal(env: &Env) -> Result<(), Error> {
+    let current = crate::governance::list_guardians(env).len();
+    if current <= MIN_GUARDIANS {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Admin-side helper that reads the governance timelock delay from storage,
+/// falling back to the governance module's default only when unset.
+pub fn get_governance_timelock_delay(env: &Env) -> u64 {
+    crate::governance::get_timelock_delay(env)
+}
+
 // ── Configuration Functions ───────────────────────────────────────────────────
 
 pub fn do_set_min_topup(env: &Env, admin: Address, min_topup: i128) -> Result<(), Error> {
     require_admin_auth(env, &admin)?;
-    if min_topup <= 0 {
-        return Err(Error::InvalidAmount);
-    }
+    validate_min_topup(min_topup)?;
     let old_min_topup = get_min_topup(env).unwrap_or(0);
     enforce_config_cooldown(env, "MinTopup")?;
     write_config(env, &DataKey::MinTopup, &min_topup);
@@ -370,6 +402,46 @@ pub fn do_set_grace_period(env: &Env, admin: Address, grace_period: u64) -> Resu
 
 pub fn get_grace_period(env: &Env) -> Result<u64, Error> {
     read_config(env, &DataKey::GracePeriod).ok_or(Error::NotInitialized)
+}
+
+/// Set the global dispute response window. Admin updates are rate-limited;
+/// guardian-approved governance proposals intentionally bypass that cooldown.
+pub fn do_set_dispute_window_secs(
+    env: &Env,
+    admin: Address,
+    window_secs: u64,
+) -> Result<(), Error> {
+    require_admin_auth(env, &admin)?;
+    enforce_config_cooldown(env, "DisputeWindowSecs")?;
+    apply_dispute_window_secs(env, window_secs)
+}
+
+/// Return the configured dispute response window, or the historical 14-day default.
+pub fn get_dispute_window_secs(env: &Env) -> u64 {
+    read_config(env, &DataKey::DisputeWindowSecs)
+        .unwrap_or(crate::types::DISPUTE_WINDOW_SECS)
+}
+
+/// Apply a validated dispute-window value. Used by direct admin and governance paths.
+pub(crate) fn apply_dispute_window_secs(env: &Env, window_secs: u64) -> Result<(), Error> {
+    if window_secs < crate::types::MIN_DISPUTE_WINDOW_SECS
+        || window_secs > crate::types::MAX_DISPUTE_WINDOW_SECS
+    {
+        return Err(Error::InvalidInput);
+    }
+
+    let old_window_secs = get_dispute_window_secs(env);
+    write_config(env, &DataKey::DisputeWindowSecs, &window_secs);
+    env.events().publish(
+        (Symbol::new(env, "dispute_window_updated"),),
+        crate::types::DisputeWindowUpdatedEvent {
+            old_window_secs,
+            new_window_secs: window_secs,
+            timestamp: env.ledger().timestamp(),
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+        },
+    );
+    Ok(())
 }
 
 pub fn do_set_subscriber_create_cap(env: &Env, admin: Address, cap: u32) -> Result<(), Error> {
@@ -443,6 +515,26 @@ pub fn remove_accepted_token(env: &Env, admin: Address, token: Address) -> Resul
         return Err(Error::InvalidInput);
     }
 
+    // A token cannot be removed while any live subscription still references
+    // it; otherwise existing subscriptions could become unchargeable and their
+    // prepaid balances inaccessible. Callers must cancel or migrate all
+    // `Active` and `GracePeriod` subscriptions first (e.g. via
+    // `cancel_subscriptions_for_token`).
+    let token_ids: Vec<u32> = env
+        .storage()
+        .instance()
+        .get(&DataKey::TokenSubs(token.clone()))
+        .unwrap_or(Vec::new(env));
+    for id in token_ids.iter() {
+        if let Some(sub) = env.storage().persistent().get::<_, Subscription>(&DataKey::Sub(id)) {
+            if matches!(sub.status, SubscriptionStatus::Active | SubscriptionStatus::GracePeriod) {
+                return Err(Error::InvalidStatusTransition);
+            }
+        }
+    }
+    // Snapshot count before mutation for the event payload.
+    let remaining_subscription_count = token_ids.len();
+
     // Require multi-sig approval for removing tokens
     let proposal_id = require_multisig_approval(
         env,
@@ -465,10 +557,22 @@ pub fn remove_accepted_token(env: &Env, admin: Address, token: Address) -> Resul
         }
     }
     storage.set(&accepted_tokens_key(), &next);
-    
+
     // Mark the multi-sig proposal as consumed
     consume_multisig_proposal(env, proposal_id)?;
-    
+
+    env.events().publish(
+        (Symbol::new(env, "token_removed"),),
+        TokenRemovedEvent {
+            token: token.clone(),
+            remaining_subscription_count,
+            admin,
+            timestamp: env.ledger().timestamp(),
+            schema_version: BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
+        },
+    );
+
     Ok(())
 }
 
@@ -482,6 +586,58 @@ pub fn list_accepted_tokens(env: &Env) -> Vec<AcceptedToken> {
         }
     }
     out
+}
+
+/// Bulk-cancel all subscriptions denominated in `token`, paginated by `start`
+/// and `limit`.
+///
+/// This is the admin migration path for #583: after a token is removed from
+/// the registry (or before removal, to drain live subs), the admin can sweep
+/// all subscriptions that settled in `token` into `Cancelled` state, refunding
+/// each subscriber's prepaid balance immediately via the standard
+/// `apply_cancellation` path.
+///
+/// # Arguments
+/// - `admin` — the caller; must be the current admin or operator.
+/// - `token` — the settlement token whose subscriptions to cancel.
+/// - `start` — 0-based offset into the `TokenSubs` index (for pagination).
+/// - `limit` — number of IDs to process; capped at [`BATCH_MAX_SIZE`].
+/// - `nonce` — per-caller monotonic nonce for replay protection.
+///
+/// # Errors
+/// - `Unauthorized` / `Forbidden` if `admin` is not the current admin or operator.
+/// - `BatchTooLarge` if `limit` exceeds [`BATCH_MAX_SIZE`].
+/// - `InvalidInput` if `limit` is 0.
+pub fn cancel_subscriptions_for_token(
+    env: &Env,
+    admin: Address,
+    token: Address,
+    start: u32,
+    limit: u32,
+    nonce: u64,
+) -> Result<Vec<crate::types::BulkSubscriptionResult>, Error> {
+    if limit == 0 || limit > BATCH_MAX_SIZE {
+        return Err(Error::BatchTooLarge);
+    }
+
+    let all_ids: Vec<u32> = env
+        .storage()
+        .instance()
+        .get(&DataKey::TokenSubs(token))
+        .unwrap_or(Vec::new(env));
+
+    let total = all_ids.len();
+    let mut page = Vec::new(env);
+    if start < total {
+        let end = (start + limit).min(total);
+        for id in all_ids.iter().skip(start as usize).take((end - start) as usize) {
+            page.push_back(id);
+        }
+    }
+
+    // Delegate to the standard bulk-cancel path, which handles auth,
+    // per-subscription refunds, index cleanup, and event emission.
+    crate::subscription::do_bulk_cancel_subscriptions(env, admin, &page, nonce)
 }
 
 /// Cached admin configuration values to avoid repeated instance-storage
@@ -512,60 +668,139 @@ pub(crate) fn read_cached_admin_config(env: &Env) -> Result<CachedAdminConfig, E
     })
 }
 
-/// Execute the core batch-charge loop without any auth or nonce checks.
+/// Execute the core batch-charge loop without auth or nonce advancement.
 ///
 /// Called by both `do_batch_charge` (admin path) and
 /// `operator::do_operator_batch_charge` (operator path) after their respective
 /// auth/nonce guards have been satisfied.
+///
+/// Duplicate IDs within the same batch are rejected: the first occurrence is
+/// processed normally; any subsequent occurrence of the same ID produces a
+/// `BatchChargeResult { success: false, error: Some(Error::Replay) }` without
+/// touching contract state.
 pub(crate) fn execute_batch_charge(
     env: &Env,
     subscription_ids: &Vec<u32>,
+    idem_keys: Option<&Vec<soroban_sdk::BytesN<32>>>,
 ) -> Vec<BatchChargeResult> {
     let now = env.ledger().timestamp();
     // Read all admin config values once so they are cached across the batch loop.
     let cached_admin = read_cached_admin_config(env);
-    // Cache per-merchant paused/vacation status across the batch loop so
-    // subscriptions sharing a merchant only hit storage once for it.
-    let mut merchant_cache: soroban_sdk::Map<Address, (bool, bool)> = soroban_sdk::Map::new(env);
+    // Read emergency-stop flag once to avoid per-subscription storage reads.
+    let emergency_stop_active = read_config(env, &crate::types::DataKey::EmergencyStop).unwrap_or(false);
+    // Track IDs seen in this batch to reject duplicates before they hit storage.
+    let mut seen: Map<u32, bool> = Map::new(env);
+    // Cache merchant pause/vacation status across subscriptions in the batch.
+    let mut merchant_cache: Map<Address, (bool, bool)> = Map::new(env);
     let mut results = Vec::new(env);
-    // Cache oracle prices per (merchant, token) pair so subscriptions sharing a
-    // merchant and token within the batch don't redundantly re-query the oracle.
-    let mut price_cache: std::vec::Vec<(Address, Address, u128)> = std::vec::Vec::new();
-    for id in subscription_ids.iter() {
+    let mut processed: u32 = 0;
+    let mut succeeded: u32 = 0;
+    let mut failed: u32 = 0;
+
+    for (idx, id) in subscription_ids.iter().enumerate() {
+        processed = processed.saturating_add(1);
+        // Reject duplicate IDs within the same batch.  Without this guard a
+        // caller could list the same subscription twice and charge it twice
+        // inside a single transaction, bypassing the interval check because
+        // the second charge reads the already-updated ChargedPeriod written
+        // by the first charge in the same transaction context.
+        if seen.contains_key(id) {
+            failed = failed.saturating_add(1);
+            results.push_back(BatchChargeResult {
+                subscription_id: id,
+                success: false,
+                error_code: Error::Replay.to_code(),
+                error: Some(Error::Replay),
+            });
+            continue;
+        }
+        seen.set(id, true);
+
         let admin_ref = match &cached_admin {
             Ok(cfg) => Some(cfg),
             Err(_) => None,
         };
-        let r = charge_one(env, id, now, None, admin_ref, Some(&mut merchant_cache));
+        // Extract the per-subscription idempotency key for this position, if
+        // the caller supplied an idem_keys vector.  A missing entry at index
+        // `idx` (shorter keys vec) is silently treated as no key for that ID.
+        let idem_key: Option<soroban_sdk::BytesN<32>> = idem_keys
+            .and_then(|keys| keys.get(idx as u32));
+        // Read the subscription once and thread the cached struct through the
+        // charge path so `charge_one` does not re-read it from storage.
+        let cached_sub: Option<Subscription> = env
+            .storage()
+            .persistent()
+            .get::<_, Subscription>(&DataKey::Sub(id));
+        let r = charge_one(
+            env,
+            id,
+            now,
+            idem_key,
+            admin_ref,
+            Some(&mut merchant_cache),
+            emergency_stop_active,
+            cached_sub,
+        );
         let res = match r {
             Ok(ChargeExecutionResult::Charged) => BatchChargeResult {
+                subscription_id: id,
                 success: true,
                 error_code: 0,
+                error: None,
             },
             Ok(ChargeExecutionResult::InsufficientBalance) => BatchChargeResult {
+                subscription_id: id,
                 success: false,
                 error_code: Error::InsufficientBalance.to_code(),
+                error: Some(Error::InsufficientBalance),
             },
             Ok(ChargeExecutionResult::LifetimeCapReached) => BatchChargeResult {
+                subscription_id: id,
                 success: false,
                 error_code: Error::LifetimeCapReached.to_code(),
+                error: Some(Error::LifetimeCapReached),
             },
             Ok(ChargeExecutionResult::ScheduledCancellation) => BatchChargeResult {
+                subscription_id: id,
                 success: true,
                 error_code: 0,
+                error: None,
             },
             // auto_renew=false and interval elapsed: silently skip without error.
             Ok(ChargeExecutionResult::Skipped) => BatchChargeResult {
+                subscription_id: id,
                 success: true,
                 error_code: 0,
+                error: None,
             },
             Err(e) => BatchChargeResult {
+                subscription_id: id,
                 success: false,
                 error_code: e.to_code(),
+                error: Some(e),
             },
         };
+        if res.success {
+            succeeded = succeeded.saturating_add(1);
+        } else {
+            failed = failed.saturating_add(1);
+        }
         results.push_back(res);
     }
+
+    // Emit a single aggregated summary event instead of one event per
+    // subscription, keeping ledger entry growth bounded for large batches.
+    env.events().publish(
+        (Symbol::new(env, "batch_charge_completed"),),
+        crate::types::BatchChargeCompletedEvent {
+            processed,
+            succeeded,
+            failed,
+            timestamp: now,
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+        },
+    );
+
     results
 }
 
@@ -573,9 +808,9 @@ pub(crate) fn execute_batch_charge(
 ///
 /// # Input validation
 ///
-/// Both argument-shape checks run *before* the nonce is consumed, so a
-/// malformed batch is a total no-op: no state is mutated and the caller's
-/// nonce is still valid for a corrected retry.
+/// Input validation runs before charge processing. The nonce is validated
+/// before processing, then consumed only if at least one result succeeds.
+/// An all-failure batch leaves the nonce available for a corrected retry.
 ///
 /// 1. **Batch length** — at most [`BATCH_MAX_SIZE`] ids. Larger batches are
 ///    rejected with [`Error::InvalidInput`]. This is a contract-level guard,
@@ -592,8 +827,22 @@ pub(crate) fn execute_batch_charge(
 pub fn do_batch_charge(
     env: &Env,
     subscription_ids: &Vec<u32>,
+    idem_keys: Option<&Vec<soroban_sdk::BytesN<32>>>,
     nonce: u64,
 ) -> Result<Vec<BatchChargeResult>, Error> {
+    let response = do_batch_charge_detailed(env, subscription_ids, idem_keys, nonce)?;
+    if response.duplicate_id.is_some() {
+        return Err(Error::InvalidInput);
+    }
+    Ok(response.results)
+}
+
+pub fn do_batch_charge_detailed(
+    env: &Env,
+    subscription_ids: &Vec<u32>,
+    idem_keys: Option<&Vec<soroban_sdk::BytesN<32>>>,
+    nonce: u64,
+) -> Result<crate::types::BatchChargeResponse, Error> {
     let admin = require_stored_admin_auth(env)?;
 
     // Validate batch size before processing. Reported as InvalidInput so the
@@ -606,32 +855,53 @@ pub fn do_batch_charge(
 
     // Empty batch is allowed as a no-op
     if subscription_ids.len() == 0 {
-        return Ok(Vec::new(env));
+        return Ok(crate::types::BatchChargeResponse {
+            results: Vec::new(env),
+            duplicate_id: None,
+        });
+    }
+
+    // When idem_keys are supplied their count must match subscription_ids exactly
+    // so that each key maps unambiguously to one ID by position.
+    if let Some(keys) = idem_keys {
+        if keys.len() != subscription_ids.len() {
+            return Err(Error::InvalidInput);
+        }
     }
 
     // Check for duplicate IDs and reject the entire batch if found
     let mut seen_ids = soroban_sdk::Vec::<u32>::new(env);
     for id in subscription_ids.iter() {
         if seen_ids.contains(&id) {
-            return Err(Error::InvalidInput); // Clear error for duplicate IDs
+            return Ok(crate::types::BatchChargeResponse {
+                results: Vec::new(env),
+                duplicate_id: Some(id),
+            });
         }
         seen_ids.push_back(id);
     }
 
-    // Nonce check must run after input validation but before any state mutation to prevent replay.
-    // Domain DOMAIN_BATCH_CHARGE separates this counter from other admin ops.
+    // Validate the nonce before processing, then consume it only if at least
+    // one per-item result succeeds. The entrypoint's reentrancy lock protects
+    // this deferred advance while charges perform external token calls.
+    crate::nonce::validate_nonce(env, &admin, crate::nonce::DOMAIN_BATCH_CHARGE, nonce)?;
     let batch_nonce_key = Symbol::new(env, BATCH_NONCE_CONTEXT);
     env.storage().instance().set(&batch_nonce_key, &nonce);
-    if let Err(error) =
-        crate::nonce::check_and_advance(env, &admin, crate::nonce::DOMAIN_BATCH_CHARGE, nonce)
-    {
-        env.storage().instance().remove(&batch_nonce_key);
-        return Err(error);
-    }
 
-    let results = execute_batch_charge(env, subscription_ids);
+    let results = execute_batch_charge(env, subscription_ids, idem_keys);
+    if results.iter().any(|result| result.success) {
+        if let Err(error) =
+            crate::nonce::check_and_advance(env, &admin, crate::nonce::DOMAIN_BATCH_CHARGE, nonce)
+        {
+            env.storage().instance().remove(&batch_nonce_key);
+            return Err(error);
+        }
+    }
     env.storage().instance().remove(&batch_nonce_key);
-    Ok(results)
+    Ok(crate::types::BatchChargeResponse {
+        results,
+        duplicate_id: None,
+    })
 }
 
 /// Performs a single interval-based charge. Admin only.
@@ -642,7 +912,8 @@ pub fn do_charge_subscription(
     let _admin = require_stored_admin_auth(env)?;
 
     let now = env.ledger().timestamp();
-    charge_one(env, subscription_id, now, None, None, None)
+    let emergency_stop_active = read_config(env, &crate::types::DataKey::EmergencyStop).unwrap_or(false);
+    charge_one(env, subscription_id, now, None, None, None, emergency_stop_active, None)
 }
 
 /// Performs a single usage-based charge. Admin only.
@@ -654,7 +925,8 @@ pub fn do_charge_usage(
 ) -> Result<(), Error> {
     let _admin = require_stored_admin_auth(env)?;
 
-    charge_usage_one(env, subscription_id, usage_amount, reference)?;
+    let emergency_stop_active = read_config(env, &crate::types::DataKey::EmergencyStop).unwrap_or(false);
+    charge_usage_one(env, subscription_id, usage_amount, reference, emergency_stop_active)?;
     Ok(())
 }
 
@@ -678,48 +950,12 @@ pub fn do_rotate_admin(
         nonce,
     )?;
 
-    // Disallow self-rotation: rotating to the same address is a no-op that
-    // could mask misconfiguration and wastes a transaction.
-    if new_admin == current_admin {
-        return Err(Error::SelfRotation);
+    validate_admin_target(env, &current_admin, &new_admin)?;
+    if get_admin_proposal(env).is_some() {
+        return Err(Error::ProposalAlreadyExists);
     }
-
-    // Disallow rotating to the contract itself: that would permanently lock
-    // admin privileges since the contract cannot sign transactions.
-    if new_admin == env.current_contract_address() {
-        return Err(Error::InvalidNewAdmin);
-    }
-
-    // Require multi-sig approval for admin rotation
-    let proposal_id = require_multisig_approval(
-        env,
-        crate::types::ProposalKind::RotateAdmin,
-        &new_admin,
-        None,
-        0, // no additional target3 parameter needed
-    )?;
-
     enforce_config_cooldown(env, "Admin")?;
-
-    // Atomic swap: write new admin before emitting the event so any indexer
-    // that reads state on the event sees the already-updated value.
-    write_config(env, &DataKey::Admin, &new_admin);
-    crate::governance::invalidate_pending_proposals(env);
-
-    // Mark the multi-sig proposal as consumed
-    consume_multisig_proposal(env, proposal_id)?;
-
-    env.events().publish(
-        (Symbol::new(env, "admin_rotated"),),
-        AdminRotatedEvent {
-            old_admin: current_admin,
-            new_admin,
-            timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
-        },
-    );
-
-    Ok(())
+    stage_admin_proposal(env, current_admin, new_admin)
 }
 
 pub fn do_recover_stranded_funds(
@@ -763,7 +999,7 @@ pub fn do_recover_stranded_funds(
     // Validate available recoverable balance
     let token_client = token::Client::new(env, &token);
     let contract_balance = token_client.balance(&env.current_contract_address());
-    let accounted_balance = crate::accounting::get_total_accounted(env, &token);
+    let accounted_balance = crate::accounting::get_total_accounted(env, &token)?;
 
     let recoverable = contract_balance
         .checked_sub(accounted_balance)
@@ -970,9 +1206,13 @@ pub fn get_buyout_premium_bps(env: &Env) -> u32 {
 }
 
 /// Set the auto-pause threshold (number of consecutive InsufficientBalance failures
-/// before a subscription is automatically paused). `0` disables auto-pause.
+/// before a subscription is automatically paused). The minimum valid threshold is
+/// `1`; `0` is rejected because it would pause every subscription immediately.
 pub fn do_set_auto_pause_threshold(env: &Env, admin: Address, threshold: u32) -> Result<(), Error> {
     require_admin_auth(env, &admin)?;
+    if threshold == 0 {
+        return Err(Error::InvalidInput);
+    }
     env.storage()
         .instance()
         .set(&DataKey::AutoPauseThreshold, &threshold);
@@ -988,16 +1228,26 @@ fn proposal_key(env: &Env) -> Symbol {
     Symbol::new(env, "admin_proposal")
 }
 
-pub fn do_propose_admin(env: &Env, current_admin: Address, new_admin: Address) -> Result<(), Error> {
-    current_admin.require_auth();
-    let stored = require_admin(env)?;
-    if current_admin != stored {
-        return Err(Error::Unauthorized);
+fn validate_admin_target(
+    env: &Env,
+    current_admin: &Address,
+    new_admin: &Address,
+) -> Result<(), Error> {
+    if new_admin == current_admin {
+        return Err(Error::SelfRotation);
     }
-
-    if new_admin == env.current_contract_address() {
+    if new_admin == &env.current_contract_address() {
         return Err(Error::InvalidNewAdmin);
     }
+    Ok(())
+}
+
+pub(crate) fn stage_admin_proposal(
+    env: &Env,
+    current_admin: Address,
+    new_admin: Address,
+) -> Result<(), Error> {
+    validate_admin_target(env, &current_admin, &new_admin)?;
 
     let storage = env.storage().instance();
     let now = env.ledger().timestamp();
@@ -1039,6 +1289,16 @@ pub fn do_propose_admin(env: &Env, current_admin: Address, new_admin: Address) -
     Ok(())
 }
 
+pub fn do_propose_admin(env: &Env, current_admin: Address, new_admin: Address) -> Result<(), Error> {
+    current_admin.require_auth();
+    let stored = require_admin(env)?;
+    if current_admin != stored {
+        return Err(Error::Unauthorized);
+    }
+
+    stage_admin_proposal(env, current_admin, new_admin)
+}
+
 pub fn do_claim_admin_role(env: &Env, claimant: Address) -> Result<(), Error> {
     claimant.require_auth();
 
@@ -1049,6 +1309,13 @@ pub fn do_claim_admin_role(env: &Env, claimant: Address) -> Result<(), Error> {
 
     if claimant != proposal.new_admin {
         return Err(Error::InvalidClaimant);
+    }
+
+    // A blocklisted address must never be installed as admin. Admin calls pass
+    // auth checks before any blocklist gate, so allowing this would grant full
+    // admin access to a blocklisted address.
+    if crate::blocklist::is_blocklisted(env, &claimant) {
+        return Err(Error::Forbidden);
     }
 
     let now = env.ledger().timestamp();
@@ -1065,14 +1332,26 @@ pub fn do_claim_admin_role(env: &Env, claimant: Address) -> Result<(), Error> {
 
     storage.remove(&proposal_key(env));
     write_config(env, &DataKey::Admin, &claimant);
+    env.storage()
+        .persistent()
+        .remove(&DataKey::PendingTreasuryChange);
     crate::governance::invalidate_pending_proposals(env);
 
     env.events().publish(
         (Symbol::new(env, "admin_proposal_claimed"),),
         AdminProposalClaimedEvent {
+            old_admin: old_admin.clone(),
+            new_admin: claimant.clone(),
+            timestamp: now,
+        },
+    );
+    env.events().publish(
+        (Symbol::new(env, "admin_rotated"),),
+        AdminRotatedEvent {
             old_admin,
             new_admin: claimant,
             timestamp: now,
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
         },
     );
     Ok(())
@@ -1112,6 +1391,61 @@ pub fn get_auto_pause_threshold(env: &Env) -> u32 {
         .instance()
         .get(&DataKey::AutoPauseThreshold)
         .unwrap_or(0u32)
+}
+
+// ── Auto-cancel threshold (#770) ──────────────────────────────────────────────
+
+/// Set the maximum number of consecutive failed charges after which a
+/// subscription is automatically cancelled. `0` disables auto-cancel.
+pub fn do_set_max_consecutive_failures(
+    env: &Env,
+    admin: Address,
+    threshold: u32,
+) -> Result<(), Error> {
+    require_admin_auth(env, &admin)?;
+    enforce_config_cooldown(env, "MaxConsecutiveFailures")?;
+    write_config(env, &DataKey::MaxConsecutiveFailures, &threshold);
+    env.events().publish(
+        (Symbol::new(env, "max_consecutive_failures_updated"),),
+        threshold,
+    );
+    Ok(())
+}
+
+/// Return the configured auto-cancel threshold. `0` means disabled.
+pub fn get_max_consecutive_failures(env: &Env) -> u32 {
+    read_config(env, &DataKey::MaxConsecutiveFailures).unwrap_or(0u32)
+}
+
+// ── Global KYC flag (#772) ────────────────────────────────────────────────────
+
+/// Return the global `kyc_required` flag, defaulting to `false` when the key
+/// has never been written (pre-migration deployments).
+pub fn get_kyc_required(env: &Env) -> bool {
+    read_config(env, &DataKey::KycRequired).unwrap_or(false)
+}
+
+/// Set the global `kyc_required` flag. Admin only.
+pub fn do_set_kyc_required(env: &Env, admin: Address, required: bool) -> Result<(), Error> {
+    require_admin_auth(env, &admin)?;
+    enforce_config_cooldown(env, "KycRequired")?;
+    write_config(env, &DataKey::KycRequired, &required);
+    env.events().publish(
+        (Symbol::new(env, "kyc_required_updated"),),
+        required,
+    );
+    Ok(())
+}
+
+/// One-time migration helper that initializes `kyc_required = false` only if
+/// the key is missing. Idempotent: calling it again is a no-op. Admin only.
+pub fn init_kyc_required(env: &Env, admin: Address) -> Result<bool, Error> {
+    require_admin_auth(env, &admin)?;
+    if has_config(env, &DataKey::KycRequired) {
+        return Ok(false);
+    }
+    write_config(env, &DataKey::KycRequired, &false);
+    Ok(true)
 }
 
 // ── Schema migration ──────────────────────────────────────────────────────────
@@ -1174,6 +1508,7 @@ fn count_legacy_config_keys(env: &Env) -> u32 {
         DataKey::Admin,
         DataKey::MinTopup,
         DataKey::GracePeriod,
+        DataKey::DisputeWindowSecs,
         DataKey::NextId,
         DataKey::EmergencyStop,
         DataKey::Treasury,
@@ -1181,7 +1516,7 @@ fn count_legacy_config_keys(env: &Env) -> u32 {
         DataKey::Operator,
         DataKey::SchemaVersion,
     ];
-    keys.iter().filter(|key| instance.has(key)).count() as u32
+    keys.iter().filter(|key| instance.has(*key)).count() as u32
 }
 
 fn count_rewriteable_subscriptions(env: &Env) -> u32 {
@@ -1209,6 +1544,7 @@ fn plan_schema_migration(
     let needs_config_migration = stored_version <= 2 && binary_version >= 3;
     let needs_ledger_expiration_rewrite = stored_version <= 3 && binary_version >= 4;
     let needs_sub_account_label_rewrite = stored_version <= 4 && binary_version >= 5;
+    let needs_kyc_flag_init = stored_version <= 5 && binary_version >= 6;
     let subscription_count = if dry_run
         && (needs_ledger_expiration_rewrite || needs_sub_account_label_rewrite)
     {
@@ -1225,16 +1561,17 @@ fn plan_schema_migration(
         } else {
             0
         },
-        subscriptions_for_ledger_expiration: if needs_ledger_expiration_rewrite {
+        subs_for_ledger_expiry: if needs_ledger_expiration_rewrite {
             subscription_count
         } else {
             0
         },
-        subscriptions_for_sub_account_label: if needs_sub_account_label_rewrite {
+        subs_for_sub_account_label: if needs_sub_account_label_rewrite {
             subscription_count
         } else {
             0
         },
+        kyc_flag_initialized: needs_kyc_flag_init && !has_config(env, &DataKey::KycRequired),
         dry_run,
         would_change: stored_version != binary_version,
     }
@@ -1274,6 +1611,19 @@ pub fn do_migrate_config_to_persistent_internal(env: &Env) -> Result<(), Error> 
         persistent.set(&DataKey::GracePeriod, &val);
         crate::subscription::maybe_extend_ttl(env, &DataKey::GracePeriod, SUB_TTL_THRESHOLD, SUB_TTL_EXTEND_TO);
         instance.remove(&DataKey::GracePeriod);
+    }
+
+    // DisputeWindowSecs
+    if instance.has(&DataKey::DisputeWindowSecs) {
+        let val: u64 = instance.get(&DataKey::DisputeWindowSecs).unwrap_or(0);
+        persistent.set(&DataKey::DisputeWindowSecs, &val);
+        crate::subscription::maybe_extend_ttl(
+            env,
+            &DataKey::DisputeWindowSecs,
+            SUB_TTL_THRESHOLD,
+            SUB_TTL_EXTEND_TO,
+        );
+        instance.remove(&DataKey::DisputeWindowSecs);
     }
 
     // 5. NextId
@@ -1441,6 +1791,12 @@ pub fn do_migrate(
         return Err(crate::types::Error::SchemaVersionMismatch);
     }
 
+    // Reject unknown target versions: only versions this binary knows how to
+    // migrate to are accepted.
+    if binary_version > crate::STORAGE_VERSION {
+        return Err(crate::types::Error::SchemaVersionMismatch);
+    }
+
     let mut summary = plan_schema_migration(env, stored_version, binary_version, dry_run);
 
     if dry_run {
@@ -1468,7 +1824,7 @@ pub fn do_migrate(
             // would otherwise fail to deserialize and every `get_subscription`
             // call would panic after the binary upgrade.
             (3, _) => {
-                summary.subscriptions_for_ledger_expiration =
+                summary.subs_for_ledger_expiry =
                     rewrite_subscriptions_for_ledger_expiration(env);
                 current = 4;
             }
@@ -1476,9 +1832,18 @@ pub fn do_migrate(
             // `sub_account_label: Option<Symbol>` field deserializes cleanly
             // for subscriptions created before STORAGE_VERSION 5.
             (4, _) => {
-                summary.subscriptions_for_sub_account_label =
+                summary.subs_for_sub_account_label =
                     rewrite_subscriptions_for_sub_account_label(env);
                 current = 5;
+            }
+            // v5 → v6: initialize the global `kyc_required` flag to `false`
+            // only when the key is missing (idempotent).
+            (5, _) => {
+                if !has_config(env, &DataKey::KycRequired) {
+                    write_config(env, &DataKey::KycRequired, &false);
+                    summary.kyc_flag_initialized = true;
+                }
+                current = 6;
             }
             _ => {
                 current += 1;
@@ -1519,4 +1884,25 @@ pub fn do_migrate(
     );
 
     Ok(summary)
+}
+
+/// Versioned migration entrypoint: migrate from an explicit `from_version` to
+/// the current `STORAGE_VERSION`. Admin-gated, idempotent, and rejects
+/// unknown or downgrade versions.
+pub fn migrate_from_version(
+    env: &Env,
+    admin: Address,
+    from_version: u32,
+) -> Result<SchemaMigrationSummary, crate::types::Error> {
+    require_admin_auth(env, &admin)?;
+
+    let stored_version = get_schema_version(env);
+    if from_version != stored_version {
+        return Err(crate::types::Error::SchemaVersionMismatch);
+    }
+    if from_version > crate::STORAGE_VERSION {
+        return Err(crate::types::Error::SchemaVersionMismatch);
+    }
+
+    do_migrate(env, admin, crate::STORAGE_VERSION, false)
 }

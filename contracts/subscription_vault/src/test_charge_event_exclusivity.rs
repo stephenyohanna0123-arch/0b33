@@ -28,7 +28,7 @@ use soroban_sdk::{FromVal, Symbol};
 
 use crate::test_utils::fixtures;
 use crate::test_utils::setup::TestEnv;
-use crate::SubscriptionStatus;
+use crate::{SubscriptionStatus, SubscriptionStatusChangedEvent};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -238,6 +238,35 @@ fn test_grace_period_transition_exclusivity() {
 
     assert!(!has_charged_event(&test_env), "grace period must not emit charged event");
     assert!(has_failure_event(&test_env), "grace period must emit failure event");
+}
+
+#[test]
+fn charge_status_transition_emits_typed_event() {
+    let test_env = TestEnv::default();
+    test_env.env.ledger().set_timestamp(T0);
+    let id = setup_funded_active_with_balance(&test_env, AMOUNT - 1);
+
+    test_env.env.ledger().set_timestamp(T0 + INTERVAL + 1);
+    charge(&test_env, id);
+
+    let events = test_env.env.events().all();
+    let event = events
+        .iter()
+        .find(|(_, topics, _)| {
+            Symbol::from_val(&test_env.env, &topics.get(0).unwrap())
+                == Symbol::new(&test_env.env, "subscription_status_changed")
+        })
+        .expect("charge status transition must emit an event");
+    let status_change: SubscriptionStatusChangedEvent = FromVal::from_val(&test_env.env, &event.2);
+    assert_eq!(status_change.subscription_id, id);
+    assert_eq!(status_change.previous_status, SubscriptionStatus::Active);
+    assert_eq!(status_change.new_status, SubscriptionStatus::GracePeriod);
+    assert_eq!(status_change.timestamp, T0 + INTERVAL + 1);
+    assert_eq!(
+        status_change.schema_version,
+        crate::types::SUBSCRIPTION_STATUS_CHANGED_EVENT_SCHEMA_VERSION
+    );
+    assert_eq!(status_change.batch_nonce, None);
 }
 
 /// Subscription with exactly the charge amount: success, no failure.

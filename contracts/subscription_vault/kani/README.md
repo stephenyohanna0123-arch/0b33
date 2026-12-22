@@ -24,7 +24,7 @@ cargo kani --harness cancel_refund_bounded \
 
 ### `cancel_refund.rs`
 
-Verifies the `compute_cancel_refund` pure helper in `src/subscription.rs`,
+Verifies the `compute_cancel_refund_after_fee` pure helper in `src/subscription.rs`,
 which calculates the amount returned to a subscriber when they cancel a
 subscription.
 
@@ -32,28 +32,28 @@ subscription.
 
 | Harness | Property |
 |---|---|
-| `cancel_refund_bounded` | For every `ii28` balance the refund is `≤ balance` (no over-refund) and `== balance` (no hidden deduction). |
+| `cancel_refund_bounded` | For every non-negative balance and earned fee, the refund is non-negative, does not exceed the balance, and the refund plus deducted fee equals the balance. |
 | `cancel_refund_zero_balance` | A zero balance produces a zero refund. |
-| `cancel_refund_max_balance` | `i128::MAX` balance does not overflow and returns `ii28::MAX` |
+| `cancel_refund_max_balance` | `i128::MAX` balance does not overflow. |
 
-`cancel_refund_bounded` uses `kani::any()` to range over the full `ii28`
-domain, giving exhaustive coverage rather than sampled coverage.
+`cancel_refund_bounded` uses `kani::any()` for both inputs and constrains them
+to the non-negative values guaranteed by the contract's prepaid-balance and
+fee invariants.
 
 #### Security relevance
 
-The cancellation path moves `prepaid_balance` out of escrow and back to the
-subscriber. An arithmetic bug here could allow a drain (refund > escrowed
-amount) or silently shortchange the subscriber. The proofs rule out both
-outcomes for all possible balance values.
+The cancellation path divides `prepaid_balance` between the earned fee and
+subscriber refund. An arithmetic bug could over-refund or misstate the split.
+The proofs rule out those outcomes for all non-negative values.
 
 #### Assumptions
 
-- `compute_cancel_refund` is a pure function with no Soroban host calls. The
+- `compute_cancel_refund_after_fee` is a pure function with no Soroban host calls. The
   harness therefore runs without a simulated host environment. Any future
   change that introduces host calls (storage reads, token transfers) into this
   function would require the harness to be updated or split.
-- No assumption is placed on the input value — `kani::any::<i128>()` covers
-  negative, zero, positive, and boundary values.
+- The contract rejects negative prepaid balances before fee settlement; the
+  pure refund helper is proved for non-negative balances and earned fees.
 
 #### Known limitations / out of scope
 

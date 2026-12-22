@@ -24,11 +24,15 @@
 //! | Entrypoint | Delegate |
 //! |---|---|
 //! | `withdraw_merchant_funds` | [`crate::merchant::withdraw_merchant_funds`] |
+//! | `withdraw_merchant_funds_for_token` | [`crate::merchant::withdraw_merchant_funds_for_token`] |
 //! | `withdraw_merchant_token_funds` | [`crate::merchant::withdraw_merchant_funds_for_token`] |
 //! | `get_merchant_balance` | [`crate::merchant::get_merchant_balance`] |
 //! | `get_merchant_balance_by_token` | [`crate::merchant::get_merchant_balance_by_token`] |
 //! | `get_merchant_token_earnings` | [`crate::merchant::get_merchant_token_earnings`] |
+//! | `get_merchant_token_earnings_with_sub_accounts` | [`crate::merchant::get_merchant_token_earnings_with_sub_accounts`] |
 //! | `get_merchant_total_earnings` | [`crate::merchant::get_merchant_total_earnings`] |
+//! | `get_merchant_total_earnings_with_sub_accounts` | [`crate::merchant::get_merchant_total_earnings_with_sub_accounts`] |
+//! | `get_merchant_balance_aggregated` | [`crate::merchant::get_merchant_balance_aggregated`] |
 //! | `merchant_refund` | [`crate::merchant::merchant_refund`] |
 //!
 //! ## Merchant Config
@@ -94,6 +98,9 @@
 //! | `get_recon_summary` | [`crate::queries::get_contract_reconciliation_summary`] |
 //! | `generate_reconciliation_proof` | [`crate::queries::generate_reconciliation_proof`] |
 //! | `query_prepaid_balances_paginated` | [`crate::queries::query_prepaid_balances_paginated`] |
+//! | `get_token_reconciliation_paginated` | [`crate::queries::get_token_reconciliation_paginated`] |
+//! | `generate_reconciliation_proof_paginated` | [`crate::queries::generate_reconciliation_proof_paginated`] |
+//! | `get_contract_reconciliation_summary_paginated` | [`crate::queries::get_contract_reconciliation_summary_paginated`] |
 //!
 //! ## Dispute Resolution (merchant / admin side)
 //! | Entrypoint | Delegate |
@@ -106,8 +113,9 @@
 //! | Entrypoint | Delegate |
 //! |---|---|
 //! | `get_subscriptions_by_merchant` | [`crate::queries::get_subscriptions_by_merchant`] |
-//! | `get_subscriptions_by_merchant_paginated` | [`crate::queries::get_subscriptions_by_merchant_paginated`] |
+//! | `list_subscriptions_by_merchant` | [`crate::queries::get_subscriptions_by_merchant_paginated`] |
 //! | `get_merchant_subscription_count` | [`crate::queries::get_merchant_subscription_count`] |
+//! | `get_merchant_subscription_ids` | [`crate::queries::get_merchant_subscription_ids`] |
 //! | `get_merchant_max_subs` | [`crate::queries::get_merchant_max_subs`] |
 //! | `set_merchant_max_subs` | [`crate::subscription::do_set_merchant_max_subs`] |
 
@@ -118,19 +126,22 @@
 pub use crate::dispute::{do_lodge_escrow_dispute, do_resolve_dispute, do_respond_dispute};
 pub use crate::merchant::{
     clear_merchant_vacation, do_flush_payouts, do_set_payout_schedule, get_merchant_balance,
-    get_merchant_balance_by_token, get_merchant_config, get_merchant_multisig_config,
-    get_merchant_paused, get_merchant_token_earnings, get_merchant_total_earnings,
-    get_merchant_vacation, get_payout_schedule, get_reconciliation_snapshot,
-    get_sub_account_balance, get_sub_account_list, initialize_merchant_config,
-    is_merchant_in_vacation, merchant_refund, pause_merchant, register_sub_account,
-    set_merchant_config, set_merchant_multisig, set_merchant_vacation, unpause_merchant,
-    update_merchant_config, withdraw_merchant_funds, withdraw_merchant_funds_for_token,
-    withdraw_sub_account_funds,
+    get_merchant_balance_aggregated, get_merchant_balance_by_token, get_merchant_config,
+    get_merchant_multisig_config, get_merchant_paused, get_merchant_token_earnings,
+    get_merchant_token_earnings_with_sub_accounts, get_merchant_total_earnings,
+    get_merchant_total_earnings_with_sub_accounts, get_merchant_vacation, get_payout_schedule,
+    get_reconciliation_snapshot, get_sub_account_balance, get_sub_account_list,
+    initialize_merchant_config, is_merchant_in_vacation, merchant_refund, pause_merchant,
+    register_sub_account, set_merchant_config, set_merchant_multisig, set_merchant_vacation,
+    unpause_merchant, update_merchant_config, withdraw_merchant_funds,
+    withdraw_merchant_funds_for_token, withdraw_sub_account_funds,
 };
 pub use crate::queries::{
-    generate_reconciliation_proof, get_contract_reconciliation_summary, get_merchant_max_subs,
-    get_merchant_subscription_count, get_subscriptions_by_merchant,
-    get_subscriptions_by_merchant_paginated, get_token_reconciliation,
-    query_prepaid_balances_paginated,
+    generate_reconciliation_proof, generate_reconciliation_proof_paginated,
+    get_contract_reconciliation_summary, get_contract_reconciliation_summary_paginated,
+    get_merchant_max_subs, get_merchant_subscription_count, get_merchant_subscription_ids,
+    get_subscriptions_by_merchant, get_subscriptions_by_merchant_paginated,
+    get_token_reconciliation,
+    get_token_reconciliation_paginated, query_prepaid_balances_paginated,
 };
 pub use crate::subscription::do_set_merchant_max_subs;

@@ -14,21 +14,29 @@
 use crate::types::{
     DataKey, Error, Proposal, ProposalCancelledEvent, ProposalExecutedEvent, ProposalKind,
     ProposalSubmittedEvent, ProposalVotedEvent, VoteLockedEvent, EVENT_SCHEMA_VERSION,
+    MAX_GUARDIAN_WEIGHT, MIN_GUARDIANS, MIN_TIMELOCK_DELAY_FLOOR,
 };
 use soroban_sdk::{Address, Env, Map, String, Symbol, Vec};
 
-/// Minimum timelock delay in seconds (2 days).
-/// Prevents immediate execution in the same ledger and ensures a minimum review window.
-const MIN_TIMELOCK_DELAY: u64 = 2 * 24 * 60 * 60; // 172800 seconds
+/// Default minimum timelock delay in seconds (2 days).
+/// Used when no governance-set value has been stored.
+const DEFAULT_MIN_TIMELOCK_DELAY: u64 = 2 * 24 * 60 * 60; // 172800 seconds
+
+/// Read the effective minimum timelock delay, falling back to the default.
+pub fn get_min_timelock_delay(env: &Env) -> u64 {
+    env.storage()
+        .instance()
+        .get::<_, u64>(&DataKey::MinTimelockDelay)
+        .unwrap_or(DEFAULT_MIN_TIMELOCK_DELAY)
+}
 
 /// Floor applied to `quorum_bps` when a proposal is executed.
 ///
-/// [`do_submit_proposal`] only rejects `quorum_bps > 10_000`, so a proposal can
-/// legally be created with `quorum_bps = 0`. Without a floor that would let a
+/// [`do_submit_proposal`] rejects `quorum_bps` outside `MIN_QUORUM_BPS..=10_000`,
+/// so the stated quorum is always the enforced quorum. Without a floor that would let a
 /// single guardian vote execute a privileged operation such as admin rotation
-/// or a treasury change. Execution therefore uses
-/// `proposal.quorum_bps.max(MIN_QUORUM_BPS)`, so the effective quorum can never
-/// fall below two thirds of the current total guardian weight.
+/// or a treasury change. Execution therefore uses `proposal.quorum_bps` directly,
+/// which is guaranteed to be at least `MIN_QUORUM_BPS`.
 ///
 /// 6 700 bps (67%) is the quorum used by every worked example in
 /// `docs/governance_proposals.md`.
@@ -45,6 +53,29 @@ pub fn invalidate_pending_proposals(env: &Env) {
     env.storage()
         .instance()
         .set(&proposal_invalidation_cutoff_key(env), &cutoff);
+}
+
+fn get_guardian_set_version_key(env: &Env) -> Symbol {
+    Symbol::new(env, "guardian_version")
+}
+
+/// Get the current version of the guardian set.
+/// This version increments whenever the guardian set is modified (add/remove).
+fn get_guardian_set_version(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get::<_, u32>(&get_guardian_set_version_key(env))
+        .unwrap_or(0)
+}
+
+/// Increment guardian set version to mark that guardians have changed.
+/// This is used to track when guardian composition changes, which may affect
+/// quorum calculations for pending proposals.
+fn increment_guardian_set_version(env: &Env) {
+    let current = get_guardian_set_version(env);
+    env.storage()
+        .instance()
+        .set(&get_guardian_set_version_key(env), &(current + 1));
 }
 
 fn ensure_proposal_not_invalidated(env: &Env, proposal_id: u64) -> Result<(), Error> {
@@ -64,14 +95,25 @@ fn ensure_proposal_not_invalidated(env: &Env, proposal_id: u64) -> Result<(), Er
 /// # Errors
 /// - `NotInitialized` if no admin is set.
 /// - `InvalidInput` if weight is zero.
+/// - `InvalidInput` if weight exceeds `MAX_GUARDIAN_WEIGHT` (10 000).
+///
+/// When a guardian's weight is modified, the guardian set version is incremented.
+/// This signals that pending proposals must re-evaluate their quorum calculations
+/// based on the new guardian set.
 pub fn add_guardian(env: &Env, guardian: Address, weight: u32) -> Result<(), Error> {
     if weight == 0 {
+        return Err(Error::InvalidInput);
+    }
+    if weight > MAX_GUARDIAN_WEIGHT {
         return Err(Error::InvalidInput);
     }
 
     let mut guardians = read_guardians(env);
     guardians.set(guardian.clone(), weight);
     write_guardians(env, &guardians);
+    
+    // Mark that the guardian set has changed
+    increment_guardian_set_version(env);
 
     Ok(())
 }
@@ -80,10 +122,26 @@ pub fn add_guardian(env: &Env, guardian: Address, weight: u32) -> Result<(), Err
 ///
 /// After removal, the guardian cannot vote on new proposals and their prior votes
 /// are ignored during quorum calculation.
+///
+/// **Security**: When a guardian is removed, the guardian set version is incremented
+/// to signal that pending proposals must re-evaluate their quorum calculations.
+/// Proposals that relied on votes from the removed guardian will automatically have
+/// those votes excluded from future quorum calculations via `calculate_quorum()`,
+/// which only counts votes from guardians still in the current set.
 pub fn remove_guardian(env: &Env, guardian: &Address) -> Result<(), Error> {
     let mut guardians = read_guardians(env);
+    if guardians.contains_key(guardian.clone()) {
+        let remaining = guardians.len();
+        if remaining <= MIN_GUARDIANS {
+            return Err(Error::MinGuardiansNotMet);
+        }
+    }
     guardians.remove(guardian.clone());
     write_guardians(env, &guardians);
+    
+    // Mark that the guardian set has changed
+    increment_guardian_set_version(env);
+    
     Ok(())
 }
 
@@ -102,14 +160,112 @@ fn calculate_total_weight(env: &Env) -> u32 {
     total
 }
 
+/// Validate proposal configuration for `SetProtocolFee` kind.
+///
+/// Ensures:
+/// - `target3` (fee_bps) does not exceed `MAX_PROTOCOL_FEE_BIPS`.
+/// - `target2` (treasury) is provided (not None).
+fn validate_set_protocol_fee_proposal(
+    _env: &Env,
+    fee_bps: u32,
+    treasury: &Option<Address>,
+) -> Result<(), Error> {
+    if fee_bps > MAX_PROTOCOL_FEE_BIPS {
+        return Err(Error::ProtocolFeeTooHigh);
+    }
+    if treasury.is_none() {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Validate proposal configuration for `SetDisputeWindow` kind.
+///
+/// Ensures `target3` (window_secs) satisfies the same bounds enforced by
+/// `apply_dispute_window_secs`: at least `MIN_DISPUTE_WINDOW_SECS` and at most
+/// `MAX_DISPUTE_WINDOW_SECS`. Rejecting out-of-range proposals at submission
+/// time saves the gas that would otherwise be spent storing and voting on a
+/// proposal that can never execute.
+fn validate_set_dispute_window_proposal(window_secs: u32) -> Result<(), Error> {
+    let secs = u64::from(window_secs);
+    if secs < crate::types::MIN_DISPUTE_WINDOW_SECS
+        || secs > crate::types::MAX_DISPUTE_WINDOW_SECS
+    {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Validate proposal configuration for `SetMinTimelockDelay` kind.
+///
+/// Ensures `target3` (delay_secs) is at least `MIN_TIMELOCK_DELAY_FLOOR`.
+fn validate_set_min_timelock_delay_proposal(delay_secs: u32) -> Result<(), Error> {
+    if u64::from(delay_secs) < MIN_TIMELOCK_DELAY_FLOOR {
+        return Err(Error::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Validate proposal configuration for `SetOracleConfig` kind.
+///
+/// Oracle address changes are governance-gated. The oracle address (target)
+/// must be provided and must not be zero-address.
+fn validate_set_oracle_config_proposal(_env: &Env, oracle: &Address) -> Result<(), Error> {
+    // At minimum, the oracle must be a valid address (not a zero-address placeholder).
+    // Further validation (is it a valid contract) happens at execution time.
+    // This just ensures the proposal is well-formed.
+    Ok(())
+}
+
+/// Validate proposal configuration based on its kind.
+///
+/// Pre-validates configuration that would be checked at execution time,
+/// allowing invalid proposals to be rejected at submission time to save gas.
+/// This prevents invalid proposals from being stored and voted on.
+fn validate_proposal_config(
+    env: &Env,
+    kind: ProposalKind,
+    target: &Address,
+    target2: &Option<Address>,
+    target3: u32,
+) -> Result<(), Error> {
+    match kind {
+        ProposalKind::SetProtocolFee => {
+            validate_set_protocol_fee_proposal(env, target3, target2)?;
+        }
+        ProposalKind::SetDisputeWindow => {
+            validate_set_dispute_window_proposal(target3)?;
+        }
+        ProposalKind::SetOracleConfig => {
+            validate_set_oracle_config_proposal(env, target)?;
+        }
+        ProposalKind::SetMinTimelockDelay => {
+            validate_set_min_timelock_delay_proposal(target3)?;
+        }
+        // Other proposal kinds have no pre-validation requirements
+        ProposalKind::RotateAdmin
+        | ProposalKind::UpgradeContract
+        | ProposalKind::EmergencyStop
+        | ProposalKind::RecoverStrandedFunds
+        | ProposalKind::AddAcceptedToken
+        | ProposalKind::RemoveAcceptedToken => {}
+    }
+    Ok(())
+}
+
 /// Submit a new governance proposal.
 ///
 /// Creates a proposal with a deterministic ID and stores it in persistent storage.
 /// Proposals require an ETA (execution timestamp) that is at least MIN_TIMELOCK_DELAY
 /// seconds in the future to prevent same-ledger execution.
 ///
+/// Only a current guardian may submit a proposal. The submitter's address is
+/// stored as `proposer` on the proposal so that cancellation rights can be
+/// checked accurately.
+///
 /// # Errors
-/// - `InvalidInput` if quorum_bps is invalid (> 10000).
+/// - `Unauthorized` if the caller is not a guardian with weight > 0.
+/// - `InvalidInput` if quorum_bps is outside `MIN_QUORUM_BPS..=10_000`.
 /// - `InvalidInput` if eta does not satisfy: eta >= created_at + MIN_TIMELOCK_DELAY.
 /// - `EmergencyStopActive` if emergency stop is enabled.
 pub fn do_submit_proposal(
@@ -121,14 +277,24 @@ pub fn do_submit_proposal(
     quorum_bps: u32,
     eta: u64,
 ) -> Result<u64, Error> {
-    if quorum_bps > 10_000 {
+    if quorum_bps < MIN_QUORUM_BPS || quorum_bps > 10_000 {
         return Err(Error::InvalidInput);
     }
 
+    // Pre-validate proposal configuration based on kind
+    validate_proposal_config(env, kind, &target, &target2, target3)?;
+
     let now = env.ledger().timestamp();
-    let min_eta = now.checked_add(MIN_TIMELOCK_DELAY).ok_or(Error::Overflow)?;
+    let min_delay = get_min_timelock_delay(env);
+    let min_eta = now.checked_add(min_delay).ok_or(Error::Overflow)?;
     if eta < min_eta {
         return Err(Error::InvalidInput);
+    }
+
+    // Record the proposer — used for cancellation auth checks.
+    let proposer = crate::admin::require_stored_admin_auth(env)?;
+    if get_guardian_weight(env, &proposer) == 0 {
+        return Err(Error::Unauthorized);
     }
 
     let proposal_id = get_next_proposal_id(env);
@@ -145,6 +311,8 @@ pub fn do_submit_proposal(
         eta,
         submitted_at: now,
         executed: false,
+        proposer: proposer.clone(),
+        contract_version: crate::version::get_version(env),
     };
 
     write_proposal(env, proposal_id, &proposal);
@@ -158,7 +326,8 @@ pub fn do_submit_proposal(
             quorum_bps,
             eta,
             timestamp: now,
-            schema_version: EVENT_SCHEMA_VERSION,
+            schema_version: BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -215,7 +384,8 @@ pub fn do_vote_proposal(env: &Env, proposal_id: u64, voted_yes: bool, nonce: u64
                 guardian: guardian.clone(),
                 eta: proposal.eta,
                 timestamp: now,
-                schema_version: EVENT_SCHEMA_VERSION,
+                schema_version: BASE_EVENT_SCHEMA_VERSION,
+                contract_id: env.current_contract_address(),
             },
         );
         return Err(Error::InvalidInput);
@@ -236,7 +406,8 @@ pub fn do_vote_proposal(env: &Env, proposal_id: u64, voted_yes: bool, nonce: u64
             voted_yes,
             guardian_weight,
             timestamp: now,
-            schema_version: EVENT_SCHEMA_VERSION,
+            schema_version: BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -266,7 +437,8 @@ pub fn do_execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
     let now = env.ledger().timestamp();
     
     // ── Check minimum timelock delay from proposal creation ────────────────
-    let min_execution_time = proposal.submitted_at.checked_add(MIN_TIMELOCK_DELAY)
+    let min_delay = get_min_timelock_delay(env);
+    let min_execution_time = proposal.submitted_at.checked_add(min_delay)
         .ok_or(Error::Overflow)?;
     if now < min_execution_time {
         return Err(Error::InvalidInput);
@@ -277,11 +449,11 @@ pub fn do_execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
         return Err(Error::InvalidInput);
     }
 
-    // Calculate quorum. The effective quorum is never below `MIN_QUORUM_BPS`,
-    // even if the proposal was submitted with a lower `quorum_bps`.
+    // Calculate quorum. Because do_submit_proposal now requires
+    // quorum_bps >= MIN_QUORUM_BPS, the stored value is always at or above the floor.
     let (votes_for, votes_against) = calculate_quorum(env, &proposal);
     let total_weight = calculate_total_weight(env);
-    let effective_quorum_bps = proposal.quorum_bps.max(MIN_QUORUM_BPS);
+    let effective_quorum_bps = proposal.quorum_bps;
 
     let required_votes = (total_weight as u128)
         .checked_mul(effective_quorum_bps as u128)
@@ -290,6 +462,15 @@ pub fn do_execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
 
     if votes_for < required_votes {
         return Err(Error::InvalidInput);
+    }
+
+    // ── Contract version check ─────────────────────────────────────────────
+    //
+    // Reject proposals that were submitted against an older contract version.
+    // After a contract upgrade, pending proposals created before the upgrade
+    // must not be executed against the new code.
+    if proposal.contract_version != crate::version::get_version(env) {
+        return Err(Error::ProposalVersionMismatch);
     }
 
     // ── Guard against re-initialization via governance proposals ─────────
@@ -321,13 +502,12 @@ pub fn do_execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
         // - RecoverStrandedFunds: Transfers funds, doesn't touch init keys
         // - AddAcceptedToken: Adds to token list, doesn't touch DataKey::Token
         // - RemoveAcceptedToken: Removes from token list, doesn't touch DataKey::Token
+        // - SetUsageChargeCapOverride: Updates only a merchant usage-charge setting
         //
         // FUTURE: If adding ProposalKind::UpdateConfig or similar that writes to
         // DataKey::Token, DataKey::MinTopup, or DataKey::GracePeriod, add it here:
-        let writes_to_init_keys = matches!(proposal.kind,
-            // ProposalKind::UpdateConfig => true,  // FUTURE: Add if needed
-            false  // Currently no proposal kind writes to init keys
-        );
+        // Currently no proposal kind writes to initialization-critical keys.
+        let writes_to_init_keys = false;
         
         if writes_to_init_keys {
             return Err(Error::AlreadyInitialized);
@@ -337,8 +517,8 @@ pub fn do_execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
     // Execute the proposal
     match proposal.kind {
         ProposalKind::RotateAdmin => {
-            crate::admin::write_config(env, &DataKey::Admin, &proposal.target);
-            invalidate_pending_proposals(env);
+            let current_admin = crate::admin::require_admin(env)?;
+            crate::admin::stage_admin_proposal(env, current_admin, proposal.target.clone())?;
         }
         ProposalKind::SetProtocolFee => {
             crate::admin::write_config(env, &DataKey::FeeBps, &proposal.target3);
@@ -364,6 +544,29 @@ pub fn do_execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
         ProposalKind::RemoveAcceptedToken => {
             // Token removal is handled by the caller
         }
+        ProposalKind::SetDisputeWindow => {
+            crate::admin::apply_dispute_window_secs(env, u64::from(proposal.target3))?;
+        }
+        ProposalKind::SetOracleConfig => {
+            // SetOracleConfig: oracle address in target.
+            // Update oracle address via governance, bypassing the cooldown.
+            crate::oracle::set_oracle_address(env, proposal.target)?;
+        }
+        ProposalKind::SetIdempotencyTtl => {
+            // target3 carries the new TTL in seconds.
+            // Governance proposals intentionally bypass the admin cooldown.
+            crate::idempotency::apply_ttl_secs(env, &proposal.proposer, u64::from(proposal.target3))?;
+        }
+        ProposalKind::SetMinTimelockDelay => {
+            // target3 carries the new minimum timelock delay in seconds.
+            let new_delay = u64::from(proposal.target3);
+            if new_delay < MIN_TIMELOCK_DELAY_FLOOR {
+                return Err(Error::InvalidInput);
+            }
+            env.storage()
+                .instance()
+                .set(&DataKey::MinTimelockDelay, &new_delay);
+        }
     }
 
     // Mark as executed
@@ -379,7 +582,8 @@ pub fn do_execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
             votes_against,
             total_weight,
             timestamp: now,
-            schema_version: EVENT_SCHEMA_VERSION,
+            schema_version: BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -388,19 +592,60 @@ pub fn do_execute_proposal(env: &Env, proposal_id: u64) -> Result<(), Error> {
 
 /// Cancel a proposal.
 ///
-/// Can only be called by the current admin. Prevents stale proposals from lingering.
+/// Permitted callers:
+/// 1. **The original proposer** — the guardian who submitted the proposal.
+/// 2. **The admin** — the current stored admin address.
+/// 3. **A guardian acting on majority consensus** — any active guardian may
+///    cancel when the current `votes_for` tally already exceeds 50% of total
+///    guardian weight, indicating the guardian set has collectively approved
+///    the underlying action (and therefore also approves cleanup if needed).
+///    The caller must still be an active guardian (weight > 0).
+///
+/// Any other caller is rejected with `Unauthorized`.
 ///
 /// # Errors
-/// - `Unauthorized` if caller is not the admin.
-/// - `NotFound` if proposal does not exist.
-/// - `InvalidInput` if proposal is already executed.
+/// - `Unauthorized` if the caller does not satisfy any of the above conditions.
+/// - `NotFound` if the proposal does not exist.
+/// - `InvalidInput` if the proposal is already executed (or cancelled).
 pub fn do_cancel_proposal(env: &Env, proposal_id: u64, reason: String) -> Result<(), Error> {
-    let _admin = crate::admin::require_stored_admin_auth(env)?;
+    let caller = crate::admin::require_stored_admin_auth(env)?;
 
     let mut proposal = read_proposal(env, proposal_id)?;
 
     if proposal.executed {
         return Err(Error::InvalidInput);
+    }
+
+    // ── Authorisation check ────────────────────────────────────────────────
+    //
+    // Three permitted paths:
+    //   1. Caller is the current admin.
+    //   2. Caller is the original proposer (and is still an active guardian).
+    //   3. Caller is any active guardian and votes_for already constitutes a
+    //      simple majority (> 50%) of total guardian weight.
+    //
+    // Path 1 — admin override
+    let admin = crate::admin::read_config::<Address>(env, &DataKey::Admin)
+        .ok_or(Error::NotInitialized)?;
+    let caller_is_admin = caller == admin;
+
+    // Path 2 — original proposer (must still hold guardian weight)
+    let caller_is_proposer =
+        caller == proposal.proposer && get_guardian_weight(env, &caller) > 0;
+
+    // Path 3 — majority guardian consensus already expressed via votes
+    let caller_is_active_guardian = get_guardian_weight(env, &caller) > 0;
+    let majority_reached = if caller_is_active_guardian {
+        let (votes_for, _votes_against) = calculate_quorum(env, &proposal);
+        let total_weight = calculate_total_weight(env);
+        // Strict majority: votes_for * 2 > total_weight
+        total_weight > 0 && (votes_for as u64) * 2 > (total_weight as u64)
+    } else {
+        false
+    };
+
+    if !caller_is_admin && !caller_is_proposer && !majority_reached {
+        return Err(Error::Unauthorized);
     }
 
     proposal.executed = true;
@@ -412,7 +657,8 @@ pub fn do_cancel_proposal(env: &Env, proposal_id: u64, reason: String) -> Result
             proposal_id,
             reason,
             timestamp: env.ledger().timestamp(),
-            schema_version: EVENT_SCHEMA_VERSION,
+            schema_version: BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 

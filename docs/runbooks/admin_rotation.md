@@ -9,7 +9,7 @@
 
 ## 1. Overview
 
-This runbook governs the **two-step admin rotation** (`propose_admin` → `claim_admin_role`) for the Subscription Vault contract deployed on Stellar mainnet. The two-step flow replaces the older single-step `rotate_admin` for all planned transfers, providing a **7-day safety window** during which the proposal can be cancelled if the wrong address was targeted or the claimant key is compromised.
+This runbook governs the **two-step admin rotation** (`propose_admin` or nonce-protected `rotate_admin`, followed by `claim_admin_role`) for the Subscription Vault contract deployed on Stellar mainnet. Both initiation paths require acceptance in a separate transaction, providing a **7-day safety window** during which the proposal can be cancelled if the wrong address was targeted or the claimant key is compromised.
 
 ### Why Two-Step?
 
@@ -206,7 +206,8 @@ stellar contract invoke \
   --min_topup 1000000
 ```
 
-**Critical:** The old admin **immediately loses** all privileges. There is no grace period.
+Until the new admin accepts, the old admin remains active and retains its
+privileges. Once acceptance completes, the old admin immediately loses access.
 
 ---
 
@@ -398,19 +399,13 @@ only reports what is *pending*.
 
 **Post-rotation:** New admin can `disable_emergency_stop` to resume operations.
 
-### 5.5 Old `rotate_admin` Still Exists
+### 5.5 Nonce-Protected `rotate_admin`
 
-**Scenario:** Need to rotate immediately without the 7-day window.
-
-**Resolution:** The legacy `rotate_admin(current_admin, new_admin, nonce)` is still available. It:
-- Consumes a nonce for `DOMAIN_ADMIN_ROTATION`.
-- Updates admin atomically with no proposal window.
-- Is subject to the same `SelfRotation` and `InvalidNewAdmin` guards.
-- Is subject to the 6-hour "Admin" cooldown.
-
-**Use only when:**
-- Two-step flow is unavailable (e.g. contract upgrade reverted the feature).
-- Emergency requires immediate rotation and the signer accepts the irreversibility risk.
+`rotate_admin(current_admin, new_admin, nonce)` is also a two-step transfer
+initiation path. It consumes a nonce for `DOMAIN_ADMIN_ROTATION` and enforces
+the 6-hour "Admin" cooldown, but it does **not** change the active admin. The
+proposed address must still call `claim_admin_role` within the 7-day window.
+Until that acceptance, the current admin retains its privileges.
 
 ---
 
@@ -434,7 +429,7 @@ only reports what is *pending*.
 3. **Expiry cleanup:** Expired proposals are removed on the next `claim_admin_role` attempt. No stale proposals persist indefinitely.
 4. **Atomic admin swap:** Admin update and proposal removal happen in the same transaction. No intermediate state exists.
 5. **No backdoor:** Previous admins have no residual privileges after claim. `Unauthorized` on all admin-protected ops.
-6. **Cooldown enforcement:** `enforce_config_cooldown("Admin")` is called on both `propose_admin` and `rotate_admin`, preventing rapid-fire rotations.
+6. **Cooldown enforcement:** The nonce-protected `rotate_admin` initiation enforces `enforce_config_cooldown("Admin")`. `propose_admin` and governance-initiated transfers do not use this cooldown.
 
 ### 6.3 Multisig Considerations
 
@@ -507,7 +502,7 @@ cargo test test_admin_rotation_with_subscriptions_active
 | Cancel then re-propose | `test_cancel_then_repropose_works` | `test_admin_rotation_two_step.rs` |
 | Full lifecycle chain | `test_two_step_rotation_full_lifecycle` | `test_admin_rotation_two_step.rs` |
 | Event payload verification | `test_admin_proposal_created_event_payload`, etc. | `test_admin_rotation_two_step.rs` |
-| Old rotate_admin still works | `test_old_rotate_admin_still_works` | `test_admin_rotation_two_step.rs` |
+| Nonce-protected rotation waits for acceptance | `test_rotate_admin_creates_pending_proposal`, `test_rotate_admin_does_not_take_effect_before_acceptance` | `test_admin_rotation_two_step.rs` |
 | Happy path transfer | `happy_path_admin_a_can_transfer_to_admin_b` | `test_admin_transfer_auth.rs` |
 | Unauthorized transfer | `unauthorized_admin_b_cannot_initiate_transfer` | `test_admin_transfer_auth.rs` |
 | Self-rotation rejected | `self_rotation_rejected` | `test_admin_transfer_auth.rs` |
@@ -547,8 +542,8 @@ test test_two_step_rotation_full_lifecycle ... ok
 test test_admin_proposal_created_event_payload ... ok
 test test_admin_proposal_claimed_event_payload ... ok
 test test_admin_proposal_cancelled_event_payload ... ok
-test test_old_rotate_admin_still_works ... ok
-test test_proposal_cannot_be_claimed_by_old_admin_after_immediate_rotation ... ok
+test test_rotate_admin_creates_pending_proposal ... ok
+test test_rotate_admin_does_not_take_effect_before_acceptance ... ok
 
 test result: ok. 25 passed; 0 failed
 ```

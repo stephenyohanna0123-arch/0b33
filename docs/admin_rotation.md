@@ -2,10 +2,11 @@
 
 ## Overview
 
-The Subscription Vault contract uses a single admin address stored in instance
-storage under `DataKey::Admin`. Admin rotation allows the current administrator
-to transfer all privileges to a new address in a single atomic transaction.
-All admin-protected operations read from this single canonical key.
+The Subscription Vault contract uses a single active admin address stored in
+instance storage under `DataKey::Admin`. Rotation is two-step: the current
+administrator proposes a new address, and that address must accept in a
+separate transaction before it becomes active. Until acceptance, the current
+admin retains all privileges.
 
 ## Admin-Protected Operations
 
@@ -68,22 +69,30 @@ pub fn rotate_admin(
    - `new_admin`: the address that will become admin.
    - `nonce`: the value returned in step 1.
 
-3. **Effect**
-   - `DataKey::Admin` is updated to `new_admin` atomically.
+3. **Proposal effect**
+   - A pending proposal for `new_admin` is recorded for 7 days.
+   - `DataKey::Admin` remains `current_admin`; the current admin retains
+     privileges until acceptance.
    - `current_admin`'s rotation nonce advances to `nonce + 1`.
-   - An `admin_rotated` event is emitted (see below).
-   - Previous admin loses all privileges instantly; new admin gains them
-     in the same transaction.
+   - An `admin_proposal_created` event is emitted.
+
+4. **Accept the proposal**
+   - The proposed address calls `claim_admin_role` and supplies its own auth.
+   - On acceptance, `DataKey::Admin` changes atomically, the proposal is
+     removed, and `admin_rotated` is emitted.
+   - A different address cannot claim the proposal. The current admin may
+     cancel it before it is accepted.
 
 ### Post-Rotation
 
 - Confirm with `get_admin()`.
-- Monitor `admin_rotated` events for audit and indexing.
+- Monitor `admin_proposal_created` and `admin_rotated` events for audit and
+  indexing. Only `admin_rotated` indicates the transfer has completed.
 
 ## Event Payload
 
-Every successful rotation emits an `AdminRotatedEvent` under the
-`admin_rotated` topic:
+Every accepted rotation emits an `AdminRotatedEvent` under the `admin_rotated`
+topic:
 
 ```json
 {
@@ -136,15 +145,15 @@ This prevents:
 
 ## Risks
 
-### Irreversibility
+### Pending transfer
 
-Rotation is **irreversible** without the new admin's cooperation. If the new
-admin's keys are lost, privileged operations cannot be performed.
+The current admin remains in control until the new admin accepts. An unclaimed
+proposal expires after 7 days and can be cancelled by the current admin.
 
-### No Grace Period
+### Separate acceptance transaction
 
-The change takes effect in the same transaction. There is no delay or
-confirmation step. Verify `new_admin` carefully before submitting.
+The proposal and acceptance are separate transactions. The new admin must
+control the destination key and explicitly accept before privileges transfer.
 
 ### Self-rotation and Contract Locking
 
@@ -188,7 +197,7 @@ only after a 24-hour cooldown has elapsed since the proposal was created
 | Step | Rejects with |
 |------|---------------|
 | `propose_admin` | `Unauthorized` (caller is not the stored admin), `InvalidNewAdmin` (`new_admin == contract address`), `ProposalAlreadyExists` (a proposal is already pending *and still inside its window* — an expired one is replaced) |
-| `claim_admin_role` | `ProposalNotFound`, `ProposalCooldownActive` (within 24 h of the proposal), `ProposalExpired` (also clears the stale proposal), `InvalidClaimant` (not the proposed address) |
+| `claim_admin_role` | `ProposalNotFound`, `ProposalCooldownActive` (within 24 h of the proposal), `ProposalExpired` (also clears the stale proposal), `InvalidClaimant` (not the proposed address), `Forbidden` (the proposed address is blocklisted — a blocklisted address must never be installed as admin) |
 | `cancel_admin_proposal` | `Unauthorized` (caller is not the stored admin), `NoActiveProposal` (nothing pending) |
 
 Only one *claimable* proposal can exist at a time — a second `propose_admin`
@@ -283,11 +292,7 @@ error-code table, see [`runbooks/admin_rotation.md`](runbooks/admin_rotation.md)
 
 | Operation | Current Admin | Previous Admin | Non-Admin |
 |-----------|:---:|:---:|:---:|
-| `rotate_admin` | ✓ | ✗ `Unauthorized` | ✗ `Unauthorized` |
-| `propose_admin` | ✓ | ✗ `Unauthorized` | ✗ `Unauthorized` |
-| `cancel_admin_proposal` | ✓ | ✗ `Unauthorized` | ✗ `Unauthorized` |
-| `claim_admin_role` | ✗ (must be the *proposed* address) | ✗ `InvalidClaimant` | ✗ `InvalidClaimant` |
-| `get_admin_proposal` | ✓ (read-only, no auth) | ✓ | ✓ |
+| `rotate_admin` | ✓ (propose only) | ✗ `Unauthorized` | ✗ `Unauthorized` |
 | `set_min_topup` | ✓ | ✗ `Unauthorized` | ✗ `Unauthorized` |
 | `set_grace_period` | ✓ | ✗ `Unauthorized` | ✗ `Unauthorized` |
 | `add_accepted_token` | ✓ | ✗ `Unauthorized` | ✗ `Unauthorized` |
@@ -310,7 +315,7 @@ from this key.
 
 ### No Backdoor for Previous Admins
 
-Once rotation completes, the previous admin's address returns
+Once acceptance completes, the previous admin's address returns
 `Error::Unauthorized` on every admin-only entrypoint. There is no grace period,
 delayed revocation, or override.
 
@@ -332,7 +337,8 @@ chargeable by the new admin via `batch_charge`.
 1. **Use a multisig or governance address** for the production admin.
 2. **Query the nonce** with `get_admin_nonce(admin, 1)` before every rotation.
 3. **Verify `new_admin`** controls the private key before signing.
-4. **Monitor `admin_rotated` events** for real-time audit and alerting.
+4. **Monitor `admin_rotated` events** for real-time audit and alerting; a
+   proposal-created event alone does not mean the transfer completed.
 5. **Rotate during low-activity periods** to minimize operational risk.
 6. **Maintain an off-chain record** of all rotations and admin addresses.
 

@@ -1,5 +1,21 @@
 # Contributing to Stellabill Contracts
 
+## License
+
+This project is licensed under the terms in the [`LICENSE`](LICENSE) file. By submitting a contribution (e.g. a pull request), you agree that your contribution is provided under the same license terms.
+
+## Running Tests
+
+`cargo test` is the canonical test runner for this repository. Run it from the workspace root (or from a specific crate directory to scope the run):
+
+```bash
+cargo test
+```
+
+> Note: the legacy `run_test.sh` script has been removed to avoid confusion about which script is canonical. Use `cargo test` instead.
+
+For documentation of the helper scripts in `scripts/` (such as the error table generator), see [`scripts/README.md`](scripts/README.md).
+
 ## Event Emit Ordering Convention
 
 **CRITICAL SECURITY REQUIREMENT**: All events MUST be emitted AFTER state has been written and is durable. This prevents indexer double-counting under partial-failure scenarios.
@@ -90,3 +106,25 @@ This convention is enforced through:
 - Integration tests that verify event ordering
 
 When adding new code that emits events, always ensure events are emitted after all state mutations are complete.
+
+## Error Table Generator
+
+The error table in `docs/errors.md` is generated from the `Error` enum in `contracts/subscription_vault/src/types.rs` by `scripts/generate_error_table.py`. Do not edit `docs/errors.md` by hand.
+
+### When Adding or Changing an Error Variant
+
+If you add or change any `Error` variant in `contracts/subscription_vault/src/types.rs`, you must:
+
+1. Add the variant to the `REMEDIATION` map in `scripts/generate_error_table.py` (with its remediation guidance).
+2. Run the generator to regenerate the table:
+
+   ```bash
+   python scripts/generate_error_table.py
+   ```
+
+3. Commit the regenerated `docs/errors.md` alongside your code change.
+
+### CI Enforcement
+
+- CI runs `python scripts/generate_error_table.py --check` and fails if the table in `docs/errors.md` is stale or if any error variant is undocumented.
+- In write mode (without `--check`), the script exits non-zero when a variant is missing from the `REMEDIATION` map, so a forgotten entry is caught locally as well.

@@ -47,7 +47,7 @@ fn test_version_returns_storage_version_constant() {
 
     // The expected value is the compile-time STORAGE_VERSION in lib.rs.
     // Update this assertion whenever STORAGE_VERSION is bumped.
-    const EXPECTED_STORAGE_VERSION: u32 = 5;
+    const EXPECTED_STORAGE_VERSION: u32 = 6;
 
     assert_eq!(
         client.version(),
@@ -87,7 +87,7 @@ fn test_version_unchanged_after_no_op_migration() {
 
     let before = client.version();
 
-    // migrate() is a no-op when stored_version == binary_version (both = 5).
+    // migrate() is a no-op when stored_version == binary_version.
     client.migrate(&admin, &false);
 
     let after = client.version();
@@ -121,8 +121,8 @@ fn test_migration_dry_run_is_read_only_and_matches_applied_plan() {
     assert_eq!(preview.from_version, 2);
     assert_eq!(preview.to_version, client.version());
     assert_eq!(preview.config_keys_to_migrate, 2);
-    assert_eq!(preview.subscriptions_for_ledger_expiration, 0);
-    assert_eq!(preview.subscriptions_for_sub_account_label, 0);
+    assert_eq!(preview.subs_for_ledger_expiry, 0);
+    assert_eq!(preview.subs_for_sub_account_label, 0);
     assert!(preview.dry_run);
     assert!(preview.would_change);
     assert_eq!(env.events().all().len(), events_before);
@@ -138,12 +138,12 @@ fn test_migration_dry_run_is_read_only_and_matches_applied_plan() {
     assert_eq!(applied.to_version, preview.to_version);
     assert_eq!(applied.config_keys_to_migrate, preview.config_keys_to_migrate);
     assert_eq!(
-        applied.subscriptions_for_ledger_expiration,
-        preview.subscriptions_for_ledger_expiration
+        applied.subs_for_ledger_expiry,
+        preview.subs_for_ledger_expiry
     );
     assert_eq!(
-        applied.subscriptions_for_sub_account_label,
-        preview.subscriptions_for_sub_account_label
+        applied.subs_for_sub_account_label,
+        preview.subs_for_sub_account_label
     );
     assert!(!applied.dry_run);
     let committed_version = client.version();
@@ -155,5 +155,88 @@ fn test_migration_dry_run_is_read_only_and_matches_applied_plan() {
         );
         assert!(!storage.instance().has(&DataKey::SchemaVersion));
         assert!(!storage.instance().has(&DataKey::Token));
+    });
+}
+
+/// Running migrate() from the previous schema version (5) must initialize the
+/// `kyc_required` global flag and bump the stored schema version to the
+/// current STORAGE_VERSION.
+#[test]
+fn test_migration_from_previous_version_initializes_kyc_required() {
+    let (env, client, admin) = setup();
+    let contract_id = client.address.clone();
+
+    // Simulate a deployment that predates the kyc_required flag.
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        storage.persistent().set(&DataKey::SchemaVersion, &5u32);
+        storage.persistent().remove(&DataKey::KycRequired);
+    });
+
+    let report = client.migrate(&admin, &false);
+
+    assert_eq!(report.from_version, 5);
+    assert_eq!(report.to_version, client.version());
+    assert!(!report.dry_run);
+
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        assert_eq!(
+            storage.persistent().get::<_, u32>(&DataKey::SchemaVersion),
+            Some(client.version())
+        );
+        assert_eq!(
+            storage.persistent().get::<_, bool>(&DataKey::KycRequired),
+            Some(false),
+            "migrate() must initialize kyc_required to false"
+        );
+    });
+}
+
+/// Re-running migrate() after the kyc_required migration must be idempotent:
+/// the stored version and the kyc_required flag must not change.
+#[test]
+fn test_migration_kyc_required_is_idempotent() {
+    let (env, client, admin) = setup();
+    let contract_id = client.address.clone();
+
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        storage.persistent().set(&DataKey::SchemaVersion, &5u32);
+        storage.persistent().remove(&DataKey::KycRequired);
+    });
+
+    let first = client.migrate(&admin, &false);
+    assert_eq!(first.from_version, 5);
+    assert_eq!(first.to_version, client.version());
+
+    let version_after_first = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get::<_, u32>(&DataKey::SchemaVersion)
+            .unwrap()
+    });
+    let kyc_after_first = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .get::<_, bool>(&DataKey::KycRequired)
+            .unwrap()
+    });
+
+    // Second run is a no-op.
+    let second = client.migrate(&admin, &false);
+    assert_eq!(second.from_version, client.version());
+    assert_eq!(second.to_version, client.version());
+
+    env.as_contract(&contract_id, || {
+        let storage = env.storage();
+        assert_eq!(
+            storage.persistent().get::<_, u32>(&DataKey::SchemaVersion),
+            Some(version_after_first)
+        );
+        assert_eq!(
+            storage.persistent().get::<_, bool>(&DataKey::KycRequired),
+            Some(kyc_after_first)
+        );
     });
 }

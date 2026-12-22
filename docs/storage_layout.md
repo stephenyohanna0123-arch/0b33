@@ -27,10 +27,15 @@ The contract uses Soroban's **instance storage** for global configurations and *
 | `"admin"` | `Symbol` | `Address` | Admin address (authorized for batch operations) |
 | `"min_topup"` | `Symbol` | `i128` | Minimum deposit amount enforced |
 | `"next_id"` | `Symbol` | `u32` | Auto-incrementing subscription ID counter |
+| `DataKey::MaxConsecutiveFailures` | `DataKey` | `u32` | Maximum number of consecutive failed charges before a subscription is auto-cancelled (issue #770) |
+| `DataKey::KycRequired` | `DataKey` | `bool` | Global KYC-required flag enforced on subscription creation (issue #772) |
+| `DataKey::SchemaVersion` | `DataKey` | `u32` | Storage schema version, used by the `migrate` entrypoint to run one-time migrations |
 
-**Storage Location**: `contracts/subscription_vault/src/admin.rs` (token, admin, min_topup), `contracts/subscription_vault/src/subscription.rs` (next_id)
+**Storage Location**: `contracts/subscription_vault/src/admin.rs` (token, admin, min_topup, max_consecutive_failures, kyc_required), `contracts/subscription_vault/src/subscription.rs` (next_id), `contracts/subscription_vault/src/migration.rs` (schema_version)
 
-**Initialization**: Set once via `init()`, `min_topup` updatable via `set_min_topup()`
+**Initialization**: Set once via `init()`, `min_topup` updatable via `set_min_topup()`, `max_consecutive_failures` updatable via `set_max_consecutive_failures()`, `kyc_required` updatable via `set_kyc_required()`
+
+**Defaults for pre-existing deployments**: `MaxConsecutiveFailures` defaults to `DEFAULT_MAX_CONSECUTIVE_FAILURES` when absent, and `KycRequired` defaults to `false` when absent, so an upgraded contract keeps working before `migrate` runs. `migrate` persists these defaults explicitly and bumps `SchemaVersion`.
 
 ---
 
@@ -54,8 +59,11 @@ pub struct Subscription {
     pub status: SubscriptionStatus,    // Current state (Active/Paused/Cancelled/InsufficientBalance)
     pub prepaid_balance: i128,         // Available funds in vault
     pub usage_enabled: bool,           // Usage-based billing flag
+    pub consecutive_failed_charges: u32, // Consecutive failed charge attempts (reset on success)
 }
 ```
+
+`consecutive_failed_charges` is incremented on every failed charge and reset to `0` on a successful charge. When it reaches `MaxConsecutiveFailures`, the subscription is auto-cancelled (status `Cancelled`) instead of remaining `InsufficientBalance` indefinitely (issue #770). Records written before this field existed deserialize with `0` via the migration path.
 
 **Status Enum**:
 ```rust
@@ -71,15 +79,15 @@ pub enum SubscriptionStatus {
 
 **Storage Operations**:
 - Create: `do_create_subscription()` → sets `DataKey::Sub(id)` key in persistent storage
-- Read: `get_subscription()` → reads `DataKey::Sub(id)` key from persistent storage and extends its TTL when it is near expiration
+- Read: `get_subscription()` and collection queries that load records → read `DataKey::Sub(id)` from persistent storage and extend its TTL when it is near expiration
 - Update: All lifecycle functions modify and re-set `DataKey::Sub(id)` key in persistent storage, then extend its TTL via `SUB_TTL_THRESHOLD` / `SUB_TTL_EXTEND_TO`
 - Delete: Not implemented (cancelled subscriptions remain in persistent storage)
 
-**TTL behavior:** Subscription entries are kept alive on every read and write. Billing statement secondary index entries and billing period snapshots also carry their own TTL thresholds (`BILLING_STATEMENT_TTL_THRESHOLD`, `BILLING_STATEMENT_TTL_EXTEND_TO`, `BILLING_PERIOD_SNAPSHOT_TTL_THRESHOLD`, `BILLING_PERIOD_SNAPSHOT_TTL_EXTEND_TO`) and are extended when the corresponding storage operations execute.
+**TTL behavior:** Subscription entries are kept alive on every record read and write. This includes single-subscription queries and list/reconciliation queries that load subscription records; the subscriber index query that returns only IDs does not load or refresh the corresponding records. Billing statement secondary index entries and billing period snapshots also carry their own TTL thresholds (`BILLING_STATEMENT_TTL_THRESHOLD`, `BILLING_STATEMENT_TTL_EXTEND_TO`, `BILLING_PERIOD_SNAPSHOT_TTL_THRESHOLD`, `BILLING_PERIOD_SNAPSHOT_TTL_EXTEND_TO`) and are extended when the corresponding storage operations execute.
 
 #### TTL exhaustion semantics
 
-A `DataKey::Sub(id)` entry is readable while `live_until_ledger >= current_ledger`. The contract refreshes this window on every `get_subscription`/`write_subscription` via `extend_ttl(SUB_TTL_THRESHOLD, SUB_TTL_EXTEND_TO)`, so an entry that is touched at least once per `SUB_TTL_EXTEND_TO` window (365 days) never expires.
+A `DataKey::Sub(id)` entry is readable while `live_until_ledger >= current_ledger`. The contract refreshes this window on every subscription-record read or write via `extend_ttl(SUB_TTL_THRESHOLD, SUB_TTL_EXTEND_TO)`, so an entry that is read or written at least once per `SUB_TTL_EXTEND_TO` window (365 days) never expires.
 
 If the window does lapse, the entry is **archived/expired by the host**, and the next access does **not** degrade gracefully to `Error::NotFound` (which would only surface for a key that was never written). Instead the Soroban host aborts with `Error(Storage, InternalError)`, surfaced to the SDK test harness as a panic. This is the safe outcome: an expired record can never be silently read back as live data. On-chain, accessing it would require a `RestoreFootprint` operation before the read.
 
@@ -104,13 +112,21 @@ pub struct IdemRingBuffer {
 
 `entries` contains tuples of `(domain-separated SHA-256 fingerprint, ledger timestamp at insertion)`.
 The buffer retains at most `IDEM_HISTORY = 64` entries per subscription.
-When full, inserting a new fingerprint silently overwrites the oldest slot at `cursor`;
-the cursor then advances modulo `IDEM_HISTORY`.
+Before each insertion, expired entries (older than `IDEM_TTL_SECS`) are pruned.
+If the buffer is still at capacity after pruning — meaning all 64 retained entries are
+within the active TTL window — the insertion is **rejected** with `Error::IdemBufferFull`
+(code 6019) rather than silently overwriting the oldest live slot.  Evicting a live slot
+would open a replay window: an attacker who triggered the eviction could replay the evicted
+key as a fresh charge.
 
 Entries older than `IDEM_TTL_SECS = 7 days` are skipped on lookup and treated as absent,
 regardless of ring position. Replay protection is therefore bounded by **both** time and count:
-a key is protected for up to 7 days from insertion, or until 64 newer keys have overwritten
-its slot — whichever comes first. A missing key (empty buffer or deserialization failure
+a key is protected for up to 7 days from insertion.  A subscription can hold at most 64 live
+keys simultaneously; under normal billing cadences (daily or slower) this limit is never
+reached.  Filling 64 slots within the 7-day window requires a charge every ~2.6 hours, which
+is well above any supported subscription billing frequency.
+
+A missing key (empty buffer or deserialization failure
 from a pre-migration on-chain buffer) initializes to an empty buffer on the first insertion.
 
 The hash includes the operation domain, subscription ID, and raw 32-byte key,
@@ -186,6 +202,8 @@ classification table, so any of the steps above being skipped fails CI.
 ## Versioning and Compatibility
 
 ### Current Version
+**v2.0** - Adds `DataKey::MaxConsecutiveFailures`, `DataKey::KycRequired`, `DataKey::SchemaVersion`, and `Subscription.consecutive_failed_charges`
+
 **v1.0** - Initial storage schema (no version field stored)
 
 ### Compatibility Guarantees
@@ -203,21 +221,21 @@ classification table, so any of the steps above being skipped fails CI.
 - Reordering enum variants (changes discriminant values)
 - Changing key types (e.g., `u32` → `u64` for subscription IDs)
 
-### Schema Version Field (Recommended Future Addition)
+### Schema Version Field
 
-To enable safe migrations, add a version key:
+The contract stores its schema version under `DataKey::SchemaVersion` (instance storage):
 
 ```rust
 // In init():
-env.storage().instance().set(&Symbol::new(env, "schema_version"), &1u32);
-```
+env.storage().instance().set(&DataKey::SchemaVersion, &CURRENT_SCHEMA_VERSION);
 
-Check version before operations:
-```rust
+// Read (absent on v1.0 deployments):
 let version: u32 = env.storage().instance()
-    .get(&Symbol::new(env, "schema_version"))
+    .get(&DataKey::SchemaVersion)
     .unwrap_or(1);
 ```
+
+`CURRENT_SCHEMA_VERSION` is `2`. A missing key is treated as version `1` (the original schema), so pre-existing deployments are detected correctly.
 
 ---
 
@@ -225,10 +243,30 @@ let version: u32 = env.storage().instance()
 
 ### Soroban Contract Upgrades
 
-Soroban supports **contract code upgrades** while preserving storage:
+Soroban supports **contract code upgrades** while preserving storage. The WASM replacement itself does **not** migrate data — it only swaps code, leaving every existing key and value untouched. Any schema change therefore requires an explicit migration step after the upgrade (issue #771).
+
 1. Deploy new WASM with `soroban contract install`
 2. Upgrade instance with `soroban contract upgrade`
 3. Storage keys/values remain intact if schema is compatible
+4. **Run the `migrate` entrypoint** (admin-only) to bring storage to `CURRENT_SCHEMA_VERSION`
+
+### Versioned Migration Strategy
+
+`contracts/subscription_vault/src/migration.rs` exposes a single idempotent, admin-gated entrypoint:
+
+```rust
+pub fn migrate(env: Env) -> Result<u32, Error>
+```
+
+It reads `DataKey::SchemaVersion` (defaulting to `1`), applies every migration step whose target version is greater than the stored version, and writes the new `SchemaVersion` at the end. Calling it again on an already-migrated contract is a no-op that returns the current version.
+
+Migration steps:
+
+| From → To | Action |
+|-----------|--------|
+| 1 → 2 | Persist `DataKey::MaxConsecutiveFailures` (default `DEFAULT_MAX_CONSECUTIVE_FAILURES`) if absent; persist `DataKey::KycRequired` (`false`) if absent; backfill `Subscription.consecutive_failed_charges = 0` for subscriptions created before the field existed (lazy backfill on read also covers records not enumerated here). |
+
+Because `migrate` is idempotent and additive, it is safe to run in the same transaction batch as the upgrade, and safe to re-run if a transaction is retried.
 
 ### Safe Upgrade Checklist
 
@@ -238,6 +276,7 @@ Soroban supports **contract code upgrades** while preserving storage:
 - [ ] Test new code against existing storage in testnet
 - [ ] Document any new storage keys or fields
 - [ ] Plan migration if breaking changes required
+- [ ] Confirm the new WASM's `CURRENT_SCHEMA_VERSION` and that a `migrate` step exists for every version gap
 
 **During Upgrade**:
 - [ ] Deploy to testnet first
@@ -246,6 +285,9 @@ Soroban supports **contract code upgrades** while preserving storage:
 - [ ] Monitor for storage-related errors
 
 **After Upgrade**:
+- [ ] **Run `migrate`** (admin auth) and confirm it returns `CURRENT_SCHEMA_VERSION`
+- [ ] Verify `DataKey::SchemaVersion` is set to the expected version
+- [ ] Verify new config keys (`MaxConsecutiveFailures`, `KycRequired`) are present with expected values
 - [ ] Verify critical subscriptions still accessible
 - [ ] Check config values (token, admin, min_topup)
 - [ ] Test charge operations on existing subscriptions
@@ -294,26 +336,42 @@ pub fn get_subscription(env: &Env, id: u32) -> Result<Subscription, Error> {
 
 ---
 
-### Strategy 3: Batch Migration
+### Strategy 3: Versioned Migration Entrypoint (Implemented)
 
-Separate migration contract or admin function:
+A single admin-gated, idempotent entrypoint keyed off `DataKey::SchemaVersion`:
 
 ```rust
-pub fn migrate_subscriptions(env: Env, ids: Vec<u32>) -> Result<(), Error> {
+pub fn migrate(env: Env) -> Result<u32, Error> {
     let admin = require_admin(&env)?;
     admin.require_auth();
-    
-    for id in ids.iter() {
-        let old_sub: OldSubscription = env.storage().instance().get(&id)?;
-        let new_sub = Subscription::from_old(old_sub);
-        env.storage().instance().set(&id, &new_sub);
+
+    let version: u32 = env.storage().instance()
+        .get(&DataKey::SchemaVersion)
+        .unwrap_or(1);
+
+    if version < 2 {
+        // #770: default auto-cancel threshold
+        if !env.storage().instance().has(&DataKey::MaxConsecutiveFailures) {
+            env.storage().instance().set(
+                &DataKey::MaxConsecutiveFailures,
+                &DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            );
+        }
+        // #772: default global KYC flag
+        if !env.storage().instance().has(&DataKey::KycRequired) {
+            env.storage().instance().set(&DataKey::KycRequired, &false);
+        }
+        // #770: backfill consecutive_failed_charges on existing records
+        // (lazy backfill on read covers records not enumerated here)
     }
-    Ok(())
+
+    env.storage().instance().set(&DataKey::SchemaVersion, &CURRENT_SCHEMA_VERSION);
+    Ok(CURRENT_SCHEMA_VERSION)
 }
 ```
 
-**Pros**: Clean separation, controlled migration
-**Cons**: Requires off-chain ID tracking, multiple transactions
+**Pros**: Clean separation, controlled migration, idempotent, no off-chain ID tracking required
+**Cons**: Requires an admin transaction after every WASM upgrade
 
 ---
 
@@ -413,7 +471,7 @@ env.storage().instance().set(&key, &next);
 1. **Storage cleanup**: Add admin function to archive old subscriptions
 2. **Batch reads**: Add `get_subscriptions(Vec<u32>)` for efficiency
 3. **Storage metrics**: Track total subscriptions, active count
-4. **Migration hooks**: Add `on_upgrade()` entrypoint for automated migrations
+4. **Migration hooks**: Extend the `migrate` entrypoint with additional versioned steps as the schema evolves
 
 ### Testing Upgrades
 1. Create testnet contract with sample data
@@ -435,10 +493,10 @@ env.storage().instance().set(&key, &next);
 
 ## Summary
 
-**Storage Model**: Instance storage with Symbol keys (config) and u32 keys (subscriptions)
+**Storage Model**: Instance storage with Symbol/DataKey keys (config) and persistent `DataKey::Sub(u32)` keys (subscriptions)
 
-**Upgrade Safety**: Additive changes safe, breaking changes require migration
+**Upgrade Safety**: Additive changes safe, breaking changes require migration; WASM replacement alone never migrates data — always run `migrate` afterwards
 
-**Key Risks**: Enum reordering, key collisions, missing defaults, ID overflow
+**Key Risks**: Enum reordering, key collisions, missing defaults, ID overflow, forgetting to run `migrate` after a WASM upgrade
 
-**Best Practice**: Always test upgrades on testnet with production-like data before mainnet deployment
+**Best Practice**: Always test upgrades on testnet with production-like data before mainnet deployment, and verify `DataKey::SchemaVersion` equals `CURRENT_SCHEMA_VERSION` after running `migrate`

@@ -139,6 +139,30 @@ fn test_rotate_admin_blocked_during_emergency_stop() {
     assert_eq!(client.get_admin(), admin);
 }
 
+#[test]
+fn test_rotate_admin_invalidates_pending_treasury_change() {
+    let (env, client, _token, admin) = setup();
+    let new_admin = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    client.queue_treasury_change(&admin, &treasury, &100u32);
+    env.as_contract(&client.address, || {
+        assert!(env
+            .storage()
+            .persistent()
+            .has(&crate::types::DataKey::PendingTreasuryChange));
+    });
+
+    client.rotate_admin(&admin, &new_admin, &0u64);
+
+    env.as_contract(&client.address, || {
+        assert!(!env
+            .storage()
+            .persistent()
+            .has(&crate::types::DataKey::PendingTreasuryChange));
+    });
+}
+
 // ── claim_admin_role ─────────────────────────────────────────────────────────
 
 #[test]
@@ -405,30 +429,33 @@ fn test_admin_proposal_cancelled_event_payload() {
     assert_eq!(parsed.admin, admin);
 }
 
-// ── Old rotate_admin still works (backward compat) ───────────────────────────
+// ── Nonce-protected rotate_admin also requires acceptance ────────────────────
 
 #[test]
-fn test_old_rotate_admin_still_works() {
+fn test_rotate_admin_creates_pending_proposal() {
     let (env, client, _token, admin) = setup();
     let new_admin = Address::generate(&env);
 
-    client.rotate_admin(&admin, &new_admin);
+    client.rotate_admin(&admin, &new_admin, &0);
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(client.get_admin_proposal().unwrap().new_admin, new_admin);
+
+    client.claim_admin_role(&new_admin);
     assert_eq!(client.get_admin(), new_admin);
 }
 
 #[test]
-fn test_proposal_cannot_be_claimed_by_old_admin_after_immediate_rotation() {
+fn test_rotate_admin_does_not_take_effect_before_acceptance() {
     let (env, client, _token, admin) = setup();
     let new_admin = Address::generate(&env);
 
-    client.propose_admin(&admin, &new_admin);
-    // Use old single-step to rotate directly instead
-    client.rotate_admin(&admin, &new_admin);
-    // Claim is no longer needed; proposal is stale
-    // However, the proposal still exists since we didn't cancel it.
-    // But admin is already new_admin, and the proposal was for them.
-    // They claim it, but it should be no-op effect (already admin).
-    advance_seconds(&env, 24 * 60 * 60);
+    client.rotate_admin(&admin, &new_admin, &0);
+
+    assert_eq!(client.get_admin(), admin);
+    client.set_min_topup(&admin, &2_000_000i128);
+    assert_eq!(client.get_min_topup(), 2_000_000i128);
+    assert!(client.try_set_min_topup(&new_admin, &2_000_000i128).is_err());
+
     client.claim_admin_role(&new_admin);
     assert_eq!(client.get_admin(), new_admin);
 }

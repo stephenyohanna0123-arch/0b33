@@ -353,6 +353,11 @@ fn rotate_admin_cooldown() {
         client.try_rotate_admin(&admin, &new_admin, &nonce),
         Ok(Ok(()))
     );
+    assert_eq!(client.get_admin(), admin);
+    assert_eq!(
+        client.try_claim_admin_role(&new_admin),
+        Ok(Ok(()))
+    );
 
     // Immediately rotate back -- same "Admin" key, rejected.
     let nonce2 = client.get_admin_nonce(&new_admin, 1);
@@ -368,27 +373,22 @@ fn rotate_admin_cooldown() {
         client.try_rotate_admin(&new_admin, &admin, &nonce3),
         Ok(Ok(()))
     );
+    assert_eq!(
+        client.try_claim_admin_role(&admin),
+        Ok(Ok(()))
+    );
 }
 
 // -- Governance bypass --------------------------------------------------------
 
-/// Governance proposal execution bypasses the cooldown.
-///
-/// `execute_proposal` writes config directly via `write_config`, so it
-/// intentionally skips the cooldown guard. This test verifies the bypass.
+/// Governance proposal execution bypasses the admin cooldown when staging a
+/// pending rotation. The new admin must still accept the transfer separately.
 #[test]
 fn governance_proposal_bypasses_cooldown() {
     let (env, client, _token, admin) = setup();
     let new_admin = Address::generate(&env);
-    let guardian = Address::generate(&env);
 
     env.mock_all_auths();
-
-    // Set up a guardian.
-    assert_eq!(
-        client.try_add_guardian(&admin, &guardian, &100u32),
-        Ok(Ok(()))
-    );
 
     env.ledger().with_mut(|li| li.timestamp = 1000);
 
@@ -396,6 +396,14 @@ fn governance_proposal_bypasses_cooldown() {
     let nonce = client.get_admin_nonce(&admin, 1);
     assert_eq!(
         client.try_rotate_admin(&admin, &new_admin, &nonce),
+        Ok(Ok(()))
+    );
+    assert_eq!(
+        client.try_claim_admin_role(&new_admin),
+        Ok(Ok(()))
+    );
+    assert_eq!(
+        client.try_add_guardian(&new_admin, &new_admin, &100u32),
         Ok(Ok(()))
     );
 
@@ -415,7 +423,7 @@ fn governance_proposal_bypasses_cooldown() {
             &admin,
             &None::<Address>,
             &0u32,
-            &5000u32, // 50% quorum
+            &6_700u32, // MIN_QUORUM_BPS (67%)
             &eta,
         )
         .unwrap();
@@ -423,11 +431,17 @@ fn governance_proposal_bypasses_cooldown() {
     // Vote as guardian.
     assert_eq!(client.try_vote_proposal(&proposal_id, &true), Ok(Ok(())));
 
-    // Execute at ETA -- should succeed even though cooldown is active.
+    // Execute at ETA -- staging succeeds even though cooldown is active.
     env.ledger().with_mut(|li| li.timestamp = eta);
     assert_eq!(client.try_execute_proposal(&proposal_id), Ok(Ok(())));
 
-    // Verify admin was actually rotated.
+    // Governance stages the new admin; acceptance performs the transfer.
+    assert_eq!(client.get_admin(), new_admin);
+    assert_eq!(
+        client.get_admin_proposal().unwrap().new_admin,
+        admin
+    );
+    assert_eq!(client.try_claim_admin_role(&admin), Ok(Ok(())));
     assert_eq!(client.get_admin(), admin);
 }
 
@@ -500,7 +514,7 @@ fn event_emitted_on_success() {
             assert_eq!(evt.timestamp, 1000);
             assert_eq!(
                 evt.schema_version,
-                subscription_vault::EVENT_SCHEMA_VERSION
+                subscription_vault::BASE_EVENT_SCHEMA_VERSION
             );
             found = true;
             break;

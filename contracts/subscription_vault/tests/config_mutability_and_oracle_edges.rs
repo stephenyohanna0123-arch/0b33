@@ -312,3 +312,155 @@ fn oracle_disabled_returns_amount_unchanged() {
     assert_ne!(res, 0, "charge should have moved funds");
     assert!(TokenClient::new(&env, &token_addr).balance(&subscriber) < 50_000_000);
 }
+
+#[test]
+fn oracle_address_change_requires_and_consumes_governance_proposal() {
+    let (env, client, _token, admin) = setup();
+    client.add_guardian(&admin, &admin, &100u32);
+
+    let oracle = Address::generate(&env);
+    assert_eq!(
+        client.try_set_oracle_config(
+            &admin,
+            &true,
+            &Some(oracle.clone()),
+            &300u64,
+            &subscription_vault::OracleKind::Spot,
+            &0u64,
+            &0u128,
+            &1u128,
+        ),
+        Err(Ok(subscription_vault::Error::GovernanceRequired))
+    );
+    assert_eq!(client.get_oracle_config().oracle, None);
+
+    let eta = env.ledger().timestamp() + 3 * 24 * 60 * 60;
+    let proposal_id = client.submit_proposal(
+        &subscription_vault::ProposalKind::SetOracleConfig,
+        &oracle,
+        &None,
+        &0,
+        &6_700,
+        &eta,
+    );
+    client.vote_proposal(&proposal_id, &true, &0u64);
+    env.ledger().set_timestamp(eta);
+
+    client.set_oracle_config(
+        &admin,
+        &true,
+        &Some(oracle.clone()),
+        &300u64,
+        &subscription_vault::OracleKind::Spot,
+        &0u64,
+        &0u128,
+        &1u128,
+    );
+
+    assert_eq!(client.get_oracle_config().oracle, Some(oracle));
+    assert!(client.get_proposal(&proposal_id).executed);
+}
+
+// ── #737 — direct oracle address update must return GovernanceRequired ────────
+
+/// Regression test: a direct admin call that attempts to change the oracle
+/// address (without a prior governance proposal) must return
+/// `Error::GovernanceRequired` (#14008), not a generic multisig lookup error.
+///
+/// Three sub-cases are covered:
+///
+/// 1. **Fresh oracle** — no address stored yet; supplying any address without a
+///    proposal returns `GovernanceRequired`.
+/// 2. **Different address** — an address is already stored; attempting to swap
+///    it directly also returns `GovernanceRequired`.
+/// 3. **Same address** — supplying the currently stored address is treated as a
+///    no-op parameter update (not an address change) and succeeds without a
+///    proposal, subject only to the config cooldown.
+#[test]
+fn direct_oracle_address_change_returns_governance_required() {
+    let (env, client, _token, admin) = setup();
+    // A guardian is required so the multisig gate is active.
+    client.add_guardian(&admin, &admin, &100u32);
+
+    let oracle_a = Address::generate(&env);
+    let oracle_b = Address::generate(&env);
+
+    // ── Case 1: no oracle stored yet — any new address requires governance ───
+    assert_eq!(
+        client.try_set_oracle_config(
+            &admin,
+            &false,
+            &Some(oracle_a.clone()),
+            &0u64,
+            &subscription_vault::OracleKind::Spot,
+            &0u64,
+            &0u128,
+            &1u128,
+        ),
+        Err(Ok(subscription_vault::Error::GovernanceRequired))
+    );
+    // Oracle address must remain unset.
+    assert_eq!(client.get_oracle_config().oracle, None);
+
+    // ── Install oracle_a via the proper governance flow ───────────────────────
+    let eta = env.ledger().timestamp() + 3 * 24 * 60 * 60;
+    let pid = client.submit_proposal(
+        &subscription_vault::ProposalKind::SetOracleConfig,
+        &oracle_a,
+        &None,
+        &0,
+        &6_700,
+        &eta,
+    );
+    client.vote_proposal(&pid, &true, &0u64);
+    env.ledger().set_timestamp(eta);
+    client.set_oracle_config(
+        &admin,
+        &false,
+        &Some(oracle_a.clone()),
+        &0u64,
+        &subscription_vault::OracleKind::Spot,
+        &0u64,
+        &0u128,
+        &1u128,
+    );
+    assert_eq!(client.get_oracle_config().oracle, Some(oracle_a.clone()));
+
+    // ── Case 2: oracle_a is stored — swapping to oracle_b without a proposal
+    //            must return GovernanceRequired ────────────────────────────────
+    assert_eq!(
+        client.try_set_oracle_config(
+            &admin,
+            &false,
+            &Some(oracle_b.clone()),
+            &0u64,
+            &subscription_vault::OracleKind::Spot,
+            &0u64,
+            &0u128,
+            &1u128,
+        ),
+        Err(Ok(subscription_vault::Error::GovernanceRequired))
+    );
+    // Address must still be oracle_a — the rejected call must be a total no-op.
+    assert_eq!(client.get_oracle_config().oracle, Some(oracle_a.clone()));
+
+    // ── Case 3: passing the already-stored address is not an address change;
+    //            it must succeed without a proposal (only cooldown applies) ────
+    //
+    // The previous governance call consumed the cooldown slot; advance time so
+    // the cooldown window clears before this call.
+    env.ledger().set_timestamp(eta + 24 * 60 * 60 + 1);
+    client.set_oracle_config(
+        &admin,
+        &true,
+        &Some(oracle_a.clone()),
+        &300u64,
+        &subscription_vault::OracleKind::Spot,
+        &0u64,
+        &0u128,
+        &1u128,
+    );
+    // Address unchanged, enabled flag updated.
+    assert_eq!(client.get_oracle_config().oracle, Some(oracle_a));
+    assert!(client.get_oracle_config().enabled);
+}

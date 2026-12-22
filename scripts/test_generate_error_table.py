@@ -533,6 +533,90 @@ def test_main_no_variants_found(tmp_path):
     rc = main(["--repo-root", str(repo)])
     assert rc == 2
 
+
+# ---------------------------------------------------------------------------
+# Tests: multi-line variant definitions (issue #789)
+# ---------------------------------------------------------------------------
+
+MULTILINE_TYPES_RS = textwrap.dedent("""\
+    use soroban_sdk::contracterror;
+
+    #[contracterror]
+    #[derive(Clone, Copy, Debug)]
+    #[repr(u32)]
+    pub enum Error {
+        // --- Auth (1000-1099) ---
+        /// Caller does not have the required authorization.
+        /// This doc comment spans multiple lines.
+        Unauthorized
+            = 1001,
+
+        /// Variant with a multi-line attribute block.
+        #[allow(dead_code)]
+        #[deprecated(
+            since = "0.1.0",
+            note = "use something else"
+        )]
+        Forbidden = 1002,
+
+        /// Variant whose fields/braces span several lines.
+        InvalidArgs {
+            field_a: u32,
+            field_b: u32,
+        } = 3005,
+
+        /// Single-line variant for comparison.
+        Underflow = 5004,
+    }
+""")
+
+
+def test_parse_variants_multiline_doc_and_definition(tmp_path):
+    """A variant whose doc comment and definition span several lines."""
+    types_rs = _make_types_rs(tmp_path, MULTILINE_TYPES_RS)
+    by_name = {v.name: v for v in parse_variants(types_rs)}
+    assert "Unauthorized" in by_name
+    v = by_name["Unauthorized"]
+    assert v.code == 1001
+    assert v.category == "Auth"
+    assert "Caller does not have the required authorization." in v.doc
+    assert "This doc comment spans multiple lines." in v.doc
+
+
+def test_parse_variants_multiline_attribute_block(tmp_path):
+    """A variant with a multi-line attribute block before it."""
+    types_rs = _make_types_rs(tmp_path, MULTILINE_TYPES_RS)
+    by_name = {v.name: v for v in parse_variants(types_rs)}
+    assert "Forbidden" in by_name
+    v = by_name["Forbidden"]
+    assert v.code == 1002
+    assert v.category == "Auth"
+    assert "Variant with a multi-line attribute block." in v.doc
+
+
+def test_parse_variants_multiline_fields_braces(tmp_path):
+    """A variant with fields/braces spanning lines."""
+    types_rs = _make_types_rs(tmp_path, MULTILINE_TYPES_RS)
+    by_name = {v.name: v for v in parse_variants(types_rs)}
+    assert "InvalidArgs" in by_name
+    v = by_name["InvalidArgs"]
+    assert v.code == 3005
+    assert v.category == "Invalid Args"
+    assert "Variant whose fields/braces span several lines." in v.doc
+
+
+def test_parse_variants_multiline_mixed_with_single_line(tmp_path):
+    """Single-line variants still parse correctly alongside multi-line ones."""
+    types_rs = _make_types_rs(tmp_path, MULTILINE_TYPES_RS)
+    variants = parse_variants(types_rs)
+    names = {v.name for v in variants}
+    assert names == {"Unauthorized", "Forbidden", "InvalidArgs", "Underflow"}
+    by_name = {v.name: v for v in variants}
+    assert by_name["Underflow"].code == 5004
+    assert by_name["Underflow"].category == "Accounting"
+    codes = [v.code for v in variants]
+    assert codes == sorted(codes)
+
 # ---------------------------------------------------------------------------
 # Run directly (no pytest needed)
 # ---------------------------------------------------------------------------

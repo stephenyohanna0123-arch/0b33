@@ -20,22 +20,46 @@
 //! See `docs/reentrancy.md` and `docs/reentrancy_hardening.md` for full details on
 //! the reentrancy threat model and mitigation strategy.
 
-use crate::safe_math::{safe_add, safe_sub};
+use crate::safe_math::{safe_add, safe_add_merchant_balance, safe_sub};
 use crate::types::{
     AccruedTotals, BillingChargeKind, DataKey, Error, MerchantApprovedEvent,
     MerchantBalanceSnapshotEvent, MerchantConfig, MerchantConfigInitializedEvent,
     MerchantConfigUpdatedEvent, MerchantFeeOverrideSetEvent, MerchantMultiSigConfig,
     MerchantPausedEvent, MerchantRevokedEvent, MerchantUnpausedEvent, MerchantVacation,
-    MerchantWhitelistModeEvent, MerchantWithdrawalEvent, PayoutSchedule, PlanDeprecatedEvent,
+    MerchantWhitelistModeEvent, MerchantWithdrawalEvent, PayoutSchedule,
+    PayoutScheduleCheckedEvent, PayoutCheckReason, PlanDeprecatedEvent,
     PlanRegisteredEvent, PlanTemplate, ScheduledPayoutEvent, TokenEarnings,
-    TokenReconciliationSnapshot, VacationEndedEvent, VacationStartedEvent, MAX_FEE_BIPS,
-    is_valid_allowed_operations, OP_CHARGE,
-    MerchantPausedEvent, MerchantRevokedEvent, MerchantUnpausedEvent, MerchantWhitelistModeEvent,
-    MerchantWithdrawalEvent, PayoutSchedule, PlanDeprecatedEvent, PlanRegisteredEvent,
-    PlanTemplate, ScheduledPayoutEvent, TokenEarnings, TokenReconciliationSnapshot, MAX_FEE_BIPS,
+    TokenReconciliationSnapshot, VacationEndedEvent, VacationStartedEvent, KycKey,
+    MerchantKyc, MAX_FEE_BIPS,
     is_valid_allowed_operations, OP_CHARGE, TOPIC_WITHDRAWN,
 };
 use soroban_sdk::{token, Address, Env, String, Symbol, Vec};
+
+/// Read a merchant subscription index without leaving it in instance storage.
+///
+/// Existing deployments may still contain the index under instance storage.
+/// This helper lazily migrates that value to persistent storage and removes
+/// the instance copy on first access.
+pub fn get_merchant_subscription_ids(env: &Env, merchant: &Address) -> Vec<u32> {
+    let key = DataKey::MerchantSubs(merchant.clone());
+    if let Some(ids) = env.storage().persistent().get::<_, Vec<u32>>(&key) {
+        return ids;
+    }
+
+    if let Some(ids) = env.storage().instance().get::<_, Vec<u32>>(&key) {
+        env.storage().persistent().set(&key, &ids);
+        env.storage().instance().remove(&key);
+        ids
+    } else {
+        Vec::new(env)
+    }
+}
+
+pub fn set_merchant_subscription_ids(env: &Env, merchant: &Address, ids: &Vec<u32>) {
+    let key = DataKey::MerchantSubs(merchant.clone());
+    env.storage().persistent().set(&key, ids);
+    env.storage().instance().remove(&key);
+}
 
 /// Upper bound on how many subscription ids `count_active_subscriptions` will
 /// inspect for a single merchant before giving up and failing closed.
@@ -59,12 +83,7 @@ const MAX_MERCHANT_ACTIVE_SCAN: u32 = 5_000;
 /// than [`MAX_MERCHANT_ACTIVE_SCAN`], so an oversized index blocks the update
 /// rather than silently permitting a protected-field change.
 pub fn count_active_subscriptions(env: &Env, merchant: &Address) -> Result<u32, Error> {
-    let key = DataKey::MerchantSubs(merchant.clone());
-    let ids: Vec<u32> = env
-        .storage()
-        .instance()
-        .get(&key)
-        .unwrap_or_else(|| Vec::new(env));
+    let ids = get_merchant_subscription_ids(env, merchant);
 
     if ids.len() > MAX_MERCHANT_ACTIVE_SCAN {
         return Err(Error::InvalidInput);
@@ -145,6 +164,110 @@ pub fn set_merchant_paused(env: &Env, merchant: Address, paused: bool) {
     env.storage().instance().set(&key, &paused);
 }
 
+/// Returns whether global merchant KYC is required for charges.
+pub fn is_kyc_required(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::KycRequired)
+        .unwrap_or(false)
+}
+
+/// Rejects a charge to a merchant without an active KYC attestation when
+/// global KYC-required charging is enabled.
+pub fn require_active_merchant_kyc(env: &Env, merchant: &Address) -> Result<(), Error> {
+    if !is_kyc_required(env) {
+        return Ok(());
+    }
+
+    let key = DataKey::MerchantKyc(KycKey::MerchantStatus(merchant.clone()));
+    match env.storage().instance().get::<_, MerchantKyc>(&key) {
+        Some(kyc) if kyc.status => Ok(()),
+        _ => Err(Error::KycRequired),
+    }
+}
+
+/// Attach a KYC attestation record to a merchant. Admin only.
+///
+/// Stores a [`MerchantKyc`] record with `status = true` under
+/// `DataKey::Kyc(KycKey::MerchantStatus(merchant))`.
+///
+/// # Errors
+/// - [`Error::Unauthorized`] if `admin` is not the stored admin.
+/// - [`Error::KycAlreadyAttached`] if an active KYC record already exists for
+///   this merchant. Revoke the existing record before re-attaching.
+pub fn attach_merchant_kyc(
+    env: &Env,
+    admin: Address,
+    merchant: Address,
+    attestation_hash: soroban_sdk::Bytes,
+) -> Result<(), Error> {
+    crate::admin::require_admin_auth(env, &admin)?;
+
+    let key = DataKey::Kyc(KycKey::MerchantStatus(merchant.clone()));
+    if let Some(existing) = env.storage().instance().get::<_, MerchantKyc>(&key) {
+        if existing.status {
+            return Err(Error::KycAlreadyAttached);
+        }
+    }
+
+    let kyc = MerchantKyc {
+        attestation_hash,
+        issued_at: env.ledger().timestamp(),
+        status: true,
+    };
+    env.storage().instance().set(&key, &kyc);
+
+    Ok(())
+}
+
+/// Revoke a merchant's KYC attestation. Admin only.
+///
+/// Sets `status = false` on the existing [`MerchantKyc`] record for `merchant`.
+/// After revocation the merchant's KYC is considered inactive: the charge-time
+/// guard (`require_active_merchant_kyc`) will reject new charges when
+/// `KycRequired` is enabled, and the withdrawal guard
+/// (`require_kyc_not_revoked`) will unconditionally block withdrawals.
+///
+/// # Errors
+/// - [`Error::Unauthorized`] if `admin` is not the stored admin.
+/// - [`Error::NotFound`] if no KYC record exists for this merchant.
+pub fn revoke_merchant_kyc(
+    env: &Env,
+    admin: Address,
+    merchant: Address,
+) -> Result<(), Error> {
+    crate::admin::require_admin_auth(env, &admin)?;
+
+    let key = DataKey::Kyc(KycKey::MerchantStatus(merchant.clone()));
+    let mut kyc = env
+        .storage()
+        .instance()
+        .get::<_, MerchantKyc>(&key)
+        .ok_or(Error::NotFound)?;
+
+    kyc.status = false;
+    env.storage().instance().set(&key, &kyc);
+
+    Ok(())
+}
+
+/// Rejects a withdrawal from a merchant whose KYC has been explicitly revoked.
+///
+/// Unlike `require_active_merchant_kyc` (which only fires when the global
+/// `KycRequired` flag is set), this check is **unconditional**: if a KYC
+/// record is present and `status == false`, the merchant is blocked from
+/// withdrawing regardless of the global flag.  A missing record (merchant
+/// never submitted KYC) is not treated as revocation and passes through.
+pub fn require_kyc_not_revoked(env: &Env, merchant: &Address) -> Result<(), Error> {
+    let key = DataKey::Kyc(KycKey::MerchantStatus(merchant.clone()));
+    if let Some(kyc) = env.storage().instance().get::<_, MerchantKyc>(&key) {
+        if !kyc.status {
+            return Err(Error::Forbidden);
+        }
+    }
+    Ok(())
+}
+
 pub fn pause_merchant(env: &Env, merchant: Address) -> Result<(), Error> {
     merchant.require_auth();
 
@@ -159,7 +282,8 @@ pub fn pause_merchant(env: &Env, merchant: Address) -> Result<(), Error> {
         MerchantPausedEvent {
             merchant,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -180,7 +304,8 @@ pub fn unpause_merchant(env: &Env, merchant: Address) -> Result<(), Error> {
         MerchantUnpausedEvent {
             merchant,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -202,8 +327,12 @@ pub fn unpause_merchant(env: &Env, merchant: Address) -> Result<(), Error> {
 // - `start_ts` must be in the future or now (reject past start times).
 // - Setting a new vacation replaces any existing one.
 
-/// Returns the current vacation window for `merchant`, or `None` if not set
-/// or if the window has already expired.
+/// Returns the stored vacation window for `merchant`, or `None` if not set.
+///
+/// This is a raw read and does **not** filter out windows that have already
+/// expired. Expired entries are purged lazily by the charge path via
+/// [`flush_expired_vacation`]; use [`is_merchant_in_vacation`] for an
+/// expiry-aware check.
 pub fn get_merchant_vacation(env: &Env, merchant: &Address) -> Option<MerchantVacation> {
     let key = DataKey::MerchantVacation(merchant.clone());
     env.storage().instance().get(&key)
@@ -213,6 +342,27 @@ pub fn get_merchant_vacation(env: &Env, merchant: &Address) -> Option<MerchantVa
 pub fn is_merchant_in_vacation(env: &Env, merchant: &Address, now: u64) -> bool {
     if let Some(v) = get_merchant_vacation(env, merchant) {
         return now >= v.start_ts && now < v.end_ts;
+    }
+    false
+}
+
+/// Purge a merchant's `MerchantVacation` entry once its window has ended.
+///
+/// A vacation window is finished as soon as `now >= end_ts`; from that point the
+/// entry is dead weight in storage. Charge paths invoke this at the
+/// vacation-check gate so the first charge after `end_ts` removes the stale
+/// record, preventing vacation entries from accumulating for every merchant that
+/// has ever used vacation mode (Issue #601).
+///
+/// Returns `true` if an expired entry was removed. A window that is still active
+/// at `now` is left untouched.
+pub fn flush_expired_vacation(env: &Env, merchant: &Address, now: u64) -> bool {
+    let key = DataKey::MerchantVacation(merchant.clone());
+    if let Some(v) = env.storage().instance().get::<_, MerchantVacation>(&key) {
+        if now >= v.end_ts {
+            env.storage().instance().remove(&key);
+            return true;
+        }
     }
     false
 }
@@ -257,7 +407,8 @@ pub fn set_merchant_vacation(
             start_ts,
             end_ts,
             timestamp: now,
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -283,7 +434,8 @@ pub fn clear_merchant_vacation(env: &Env, merchant: Address) -> Result<(), Error
             VacationEndedEvent {
                 merchant,
                 timestamp: env.ledger().timestamp(),
-                schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+                contract_id: env.current_contract_address(),
             },
         );
     }
@@ -355,7 +507,8 @@ pub fn set_merchant_fee_override(
             admin,
             fee_bps: Some(fee_bps),
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -389,7 +542,8 @@ pub fn clear_merchant_fee_override(
             admin,
             fee_bps: None,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -419,7 +573,8 @@ pub fn set_whitelist_mode(env: &Env, admin: Address, enabled: bool) -> Result<()
             enabled,
             admin,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -448,7 +603,7 @@ pub fn is_merchant_approved(env: &Env, merchant: &Address) -> bool {
 /// 3. Still withdraw all accumulated funds despite revocation
 pub fn require_merchant_approved(env: &Env, merchant: &Address) -> Result<(), Error> {
     // If whitelist mode is disabled, all merchants are implicitly approved
-    if !is_whitelist_mode_enabled(env) {
+    if !get_whitelist_mode(env) {
         return Ok(());
     }
     
@@ -477,7 +632,8 @@ pub fn approve_merchant(env: &Env, admin: Address, merchant: Address) -> Result<
             merchant,
             admin,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -497,7 +653,8 @@ pub fn revoke_merchant(env: &Env, admin: Address, merchant: Address) -> Result<(
             merchant,
             admin,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -571,7 +728,8 @@ pub fn set_tag_allowlist(env: &Env, admin: Address, tags: Vec<Symbol>) -> Result
             admin,
             tags,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -635,7 +793,8 @@ pub fn set_merchant_tags(
             admin,
             tags,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -695,7 +854,8 @@ pub fn initialize_merchant_config(
             fee_bips: config.fee_bips,
             allowed_operations: config.allowed_operations,
             timestamp: config.last_updated,
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -715,6 +875,15 @@ pub fn set_merchant_config(
     )?;
 
     let key = DataKey::MerchantConfig(merchant.clone());
+
+    // Snapshot old values for the diff event before overwriting.
+    let old = get_merchant_config(env, merchant.clone());
+    let (old_payout_address, old_fee_bips, old_allowed_operations) = match old {
+        Some(ref c) => (c.payout_address.clone(), c.fee_bips, c.allowed_operations),
+        // No prior config: treat the incoming config as both old and new.
+        None => (config.payout_address.clone(), config.fee_bips, config.allowed_operations),
+    };
+
     let timestamp = env.ledger().timestamp();
     let mut updated_config = config;
     updated_config.last_updated = timestamp;
@@ -724,11 +893,15 @@ pub fn set_merchant_config(
         (Symbol::new(env, "merchant_config_set"),),
         MerchantConfigUpdatedEvent {
             merchant: merchant.clone(),
+            old_payout_address,
+            old_fee_bips,
+            old_allowed_operations,
             payout_address: updated_config.payout_address.clone(),
             fee_bips: updated_config.fee_bips,
             allowed_operations: updated_config.allowed_operations,
             timestamp,
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -749,7 +922,10 @@ fn merchant_balance_key(merchant: &Address, token: &Address) -> DataKey {
     DataKey::MerchantBalance(merchant.clone(), token.clone())
 }
 
-pub fn get_merchant_token_earnings(
+/// Returns the raw stored `TokenEarnings` in internal 9-decimal form.
+/// Used internally by all write paths (charge, withdraw, refund) that need
+/// the stored representation to accumulate or compare amounts.
+fn get_merchant_token_earnings_raw(
     env: &Env,
     merchant: &Address,
     token: &Address,
@@ -764,6 +940,38 @@ pub fn get_merchant_token_earnings(
         withdrawals: 0,
         refunds: 0,
     })
+}
+
+/// Returns `TokenEarnings` with all amounts converted to the token's **native
+/// decimal** representation.  Callers that need the internal 9-decimal amounts
+/// for arithmetic (charge, withdraw, refund) must use
+/// `get_merchant_token_earnings_raw` instead.
+pub fn get_merchant_token_earnings(
+    env: &Env,
+    merchant: &Address,
+    token: &Address,
+) -> TokenEarnings {
+    let raw = get_merchant_token_earnings_raw(env, merchant, token);
+    denormalize_token_earnings(env, token, raw)
+}
+
+/// Denormalises every `i128` field in `raw` from the internal 9-decimal
+/// representation to the token's native decimals.  On any conversion error
+/// (token not registered, overflow) the original raw value is preserved so
+/// that a query failure degrades gracefully rather than panicking.
+fn denormalize_token_earnings(env: &Env, token: &Address, raw: TokenEarnings) -> TokenEarnings {
+    let dn = |v: i128| {
+        crate::types::denormalize_amount(env, token, v).unwrap_or(v)
+    };
+    TokenEarnings {
+        accruals: AccruedTotals {
+            interval: dn(raw.accruals.interval),
+            usage:    dn(raw.accruals.usage),
+            one_off:  dn(raw.accruals.one_off),
+        },
+        withdrawals: dn(raw.withdrawals),
+        refunds:     dn(raw.refunds),
+    }
 }
 
 fn set_merchant_token_earnings(
@@ -796,6 +1004,86 @@ pub fn get_merchant_total_earnings(env: &Env, merchant: &Address) -> Vec<(Addres
     result
 }
 
+/// Returns the breakdown of merchant earnings for a single token, including
+/// primary balance and all sub-account balances.
+///
+/// This is the recommended query for off-chain reporters to understand the
+/// complete earnings picture:
+/// - `primary_balance`: funds in the primary merchant account
+/// - `sub_account_balances`: funds isolated in registered sub-accounts
+/// - `total_balance`: sum of primary + all sub-accounts
+///
+/// The parent `TokenEarnings` records the total accrual (primary + sub-accounts),
+/// but the split between primary and sub-account storage is shown in the balance
+/// fields. Reconcile using `total_balance == primary_balance + sum(sub_account_balances)`.
+pub fn get_merchant_token_earnings_with_sub_accounts(
+    env: &Env,
+    merchant: &Address,
+    token: &Address,
+) -> crate::types::MerchantTokenEarningsWithSubAccounts {
+    let primary_earnings = get_merchant_token_earnings(env, merchant, token);
+    let primary_balance = get_merchant_balance_by_token(env, merchant, token);
+
+    // Fetch all sub-account labels and their balances
+    let sub_list_key = DataKey::MerchantSubAccountList(merchant.clone());
+    let labels: Vec<Symbol> = env.storage().instance().get(&sub_list_key).unwrap_or(Vec::new(env));
+
+    let mut sub_account_balances = Vec::new(env);
+    let mut total_sub_balance: i128 = 0;
+
+    for label in labels.iter() {
+        let balance = get_sub_account_balance(env, merchant, &label);
+        if balance > 0 {
+            sub_account_balances.push_back(crate::types::SubAccountBalance {
+                label: label.clone(),
+                balance,
+            });
+            total_sub_balance = total_sub_balance.saturating_add(balance);
+        }
+    }
+
+    let total_balance = primary_balance.saturating_add(total_sub_balance);
+
+    crate::types::MerchantTokenEarningsWithSubAccounts {
+        token: token.clone(),
+        primary_earnings,
+        primary_balance,
+        sub_account_balances,
+        total_balance,
+    }
+}
+
+/// Returns per-token earnings with sub-account breakdown for a merchant.
+///
+/// This is the full breakdown query: for each token the merchant has earned from,
+/// returns the primary balance, sub-account balances, and accrual history.
+pub fn get_merchant_total_earnings_with_sub_accounts(
+    env: &Env,
+    merchant: &Address,
+) -> Vec<crate::types::MerchantTokenEarningsWithSubAccounts> {
+    let key = DataKey::MerchantTokens(merchant.clone());
+    let tokens: Vec<Address> = env.storage().instance().get(&key).unwrap_or(Vec::new(env));
+    let mut result = Vec::new(env);
+    for token in tokens.iter() {
+        let breakdown = get_merchant_token_earnings_with_sub_accounts(env, merchant, &token);
+        result.push_back(breakdown);
+    }
+    result
+}
+
+/// Returns aggregated merchant balance for a token, including all sub-accounts.
+///
+/// This is the total balance available for all merchant operations (withdrawals, etc.):
+/// `aggregated_balance = primary_balance + sum(sub_account_balances)`
+///
+/// Note: The parent `TokenEarnings` already include sub-account amounts (for roll-up
+/// reporting), but they are stored in separate buckets. This function returns the
+/// practical total of all funds the merchant controls for this token.
+pub fn get_merchant_balance_aggregated(env: &Env, merchant: &Address, token: &Address) -> i128 {
+    let breakdown = get_merchant_token_earnings_with_sub_accounts(env, merchant, token);
+    breakdown.total_balance
+}
+
 pub fn get_reconciliation_snapshot(
     env: &Env,
     merchant: &Address,
@@ -805,7 +1093,7 @@ pub fn get_reconciliation_snapshot(
     let mut result = Vec::new(env);
 
     for token in tokens.iter() {
-        let earnings = get_merchant_token_earnings(env, merchant, &token);
+        let earnings = get_merchant_token_earnings_raw(env, merchant, &token);
         let total_accruals = earnings
             .accruals
             .interval
@@ -852,6 +1140,48 @@ pub fn set_merchant_balance(env: &Env, merchant: &Address, token: &Address, bala
     env.storage().instance().set(&key, balance);
 }
 
+/// Returns the configured balance ceiling for `(merchant, token)`, if any.
+///
+/// A ceiling of `0` (or an absent entry) means no ceiling is enforced.
+pub fn get_merchant_balance_ceiling(
+    env: &Env,
+    merchant: &Address,
+    token: &Address,
+) -> Option<i128> {
+    let key = DataKey::MerchantBalanceCeiling(merchant.clone(), token.clone());
+    env.storage().instance().get(&key)
+}
+
+/// Set (or clear, with `None`) the balance ceiling for `(merchant, token)`.
+/// Admin-only.
+///
+/// Lowering the ceiling below a merchant's existing balance is permitted: the
+/// existing balance is preserved and future charges stop accumulating once the
+/// balance is at or above the ceiling.
+pub fn set_merchant_balance_ceiling(
+    env: &Env,
+    admin: Address,
+    merchant: Address,
+    token: Address,
+    ceiling: Option<i128>,
+) -> Result<(), Error> {
+    crate::admin::require_admin_auth(env, &admin)?;
+
+    if let Some(c) = ceiling {
+        if c < 0 {
+            return Err(Error::InvalidAmount);
+        }
+    }
+
+    let key = DataKey::MerchantBalanceCeiling(merchant.clone(), token.clone());
+    match ceiling {
+        Some(c) => env.storage().instance().set(&key, &c),
+        None => env.storage().instance().remove(&key),
+    }
+
+    Ok(())
+}
+
 /// Credit merchant balance (used when subscription charges process).
 #[allow(dead_code)]
 pub fn credit_merchant_balance(
@@ -877,11 +1207,22 @@ pub fn credit_merchant_balance_for_token(
 
     // ── EFFECTS: balance update
     let current = get_merchant_balance_by_token(env, merchant, token_addr);
-    let new_balance = safe_add(current, amount)?;
+
+    // Enforce the merchant balance ceiling. If the ceiling has been lowered
+    // below the merchant's existing balance, further accumulation is blocked
+    // (no-op) while the existing balance is left intact. A zero ceiling means
+    // "no ceiling configured".
+    if let Some(ceiling) = get_merchant_balance_ceiling(env, merchant, token_addr) {
+        if ceiling > 0 && current >= ceiling {
+            return Ok(());
+        }
+    }
+
+    let new_balance = safe_add_merchant_balance(current, amount)?;
     set_merchant_balance(env, merchant, token_addr, &new_balance);
 
     // ── EFFECTS: earnings update (SINGLE SOURCE OF TRUTH)
-    let mut earnings = get_merchant_token_earnings(env, merchant, token_addr);
+    let mut earnings = get_merchant_token_earnings_raw(env, merchant, token_addr);
 
     match kind {
         BillingChargeKind::Interval => {
@@ -912,11 +1253,11 @@ pub fn credit_merchant_balance_for_token(
     // ── EFFECTS: register token
     add_merchant_token(env, merchant, token_addr);
 
-    // ── ACCOUNTING (invariant anchor)
-    crate::accounting::add_total_accounted(env, token_addr, amount)?;
-
-    // ── INVARIANT (test/CI only)
-    #[cfg(any(test, feature = "invariants"))]
+    // ── INVARIANT (always on)
+    // Crediting a merchant moves value between internal buckets (subscriber
+    // prepaid balance -> merchant liability); no tokens enter or leave the
+    // vault, so `TotalAccounted` must not change here. The guard verifies no
+    // prior drift has accumulated.
     crate::invariants::assert_token_balance_invariant(env, token_addr)?;
 
     Ok(())
@@ -964,6 +1305,20 @@ pub fn withdraw_merchant_funds(env: &Env, merchant: Address, amount: i128) -> Re
     withdraw_merchant_funds_for_token(env, merchant, token_addr, amount)
 }
 
+/// Rejects a merchant withdrawal when global KYC enforcement is enabled and the
+/// merchant has no verified KYC attestation.
+fn require_merchant_kyc_for_withdrawal(env: &Env, merchant: &Address) -> Result<(), Error> {
+    if !is_kyc_required(env) {
+        return Ok(());
+    }
+
+    let key = DataKey::MerchantKyc(KycKey::MerchantStatus(merchant.clone()));
+    match env.storage().instance().get::<_, MerchantKyc>(&key) {
+        Some(kyc) if kyc.status => Ok(()),
+        _ => Err(Error::Forbidden),
+    }
+}
+
 pub fn withdraw_merchant_funds_for_token(
     env: &Env,
     merchant: Address,
@@ -975,6 +1330,10 @@ pub fn withdraw_merchant_funds_for_token(
     // CRITICAL SECURITY: Verify merchant is still approved under whitelist mode
     // Without this check, revoked merchants could withdraw all accumulated funds
     require_merchant_approved(env, &merchant)?;
+
+    // CRITICAL SECURITY: When global KYC enforcement is enabled, the merchant
+    // must hold a verified KYC attestation before any funds can be withdrawn.
+    require_merchant_kyc_for_withdrawal(env, &merchant)?;
 
     if let Some(config) = get_merchant_multisig_config(env, merchant.clone()) {
         let required_signers = config.threshold.min(config.signers.len() as u32);
@@ -1024,14 +1383,14 @@ pub fn withdraw_merchant_funds_for_token(
     // ─────────────── EFFECTS ───────────────
     set_merchant_balance(env, &merchant, &token_addr, &new_balance);
 
-    let mut earnings = get_merchant_token_earnings(env, &merchant, &token_addr);
+    let mut earnings = get_merchant_token_earnings_raw(env, &merchant, &token_addr);
     earnings.refunds = earnings
         .refunds
         .checked_add(amount)
         .ok_or(Error::Overflow)?;
     set_merchant_token_earnings(env, &merchant, &token_addr, &earnings);
     crate::accounting::sub_total_accounted(env, &token_addr, amount)?;
-    let mut earnings = get_merchant_token_earnings(env, &merchant, &token_addr);
+    let mut earnings = get_merchant_token_earnings_raw(env, &merchant, &token_addr);
     earnings.withdrawals = earnings
         .withdrawals
         .checked_add(amount)
@@ -1050,7 +1409,8 @@ pub fn withdraw_merchant_funds_for_token(
             amount,
             remaining_balance: new_balance,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
     env.events().publish(
@@ -1068,15 +1428,15 @@ pub fn withdraw_merchant_funds_for_token(
             refunded: 0,
             ledger_sequence: env.ledger().sequence(),
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
     // ─────────────── INTERACTION ───────────────
     token_client.transfer(&contract, &merchant, &amount);
 
-    // ─────────────── INVARIANT ───────────────
-    #[cfg(any(test, feature = "invariants"))]
+    // ─────────────── INVARIANT (always on) ───────────────
     crate::invariants::assert_token_balance_invariant(env, &token_addr)?;
 
     Ok(())
@@ -1116,7 +1476,7 @@ pub fn merchant_refund(
     set_merchant_balance(env, &merchant, &token_addr, &new_balance);
     crate::accounting::sub_total_accounted(env, &token_addr, amount)?;
 
-    let mut earnings = get_merchant_token_earnings(env, &merchant, &token_addr);
+    let mut earnings = get_merchant_token_earnings_raw(env, &merchant, &token_addr);
     earnings.refunds = earnings
         .refunds
         .checked_add(amount)
@@ -1131,14 +1491,15 @@ pub fn merchant_refund(
             token: token_addr.clone(),
             amount,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
     // INTERACTIONS
     let token_client = token::Client::new(env, &token_addr);
     token_client.transfer(&env.current_contract_address(), &subscriber, &amount);
-    #[cfg(any(test, feature = "invariants"))]
+    // INVARIANT (always on): refunding a subscriber removes tokens from the vault.
     crate::invariants::assert_token_balance_invariant(env, &token_addr)?;
     Ok(())
 }
@@ -1173,6 +1534,7 @@ pub fn do_set_payout_schedule(
     min_payout: i128,
 ) -> Result<PayoutSchedule, Error> {
     merchant.require_auth();
+    require_merchant_approved(env, &merchant)?;
 
     if min_payout < 0 {
         return Err(Error::InvalidAmount);
@@ -1229,7 +1591,7 @@ fn flush_merchant_token(
     // EFFECTS — update state before external call
     set_merchant_balance(env, merchant, token, &0i128);
 
-    let mut earnings = get_merchant_token_earnings(env, merchant, token);
+    let mut earnings = get_merchant_token_earnings_raw(env, merchant, token);
     earnings.withdrawals = earnings
         .withdrawals
         .checked_add(balance)
@@ -1249,14 +1611,15 @@ fn flush_merchant_token(
             amount: balance,
             remaining_balance: 0,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
     // INTERACTIONS
     let token_client = token::Client::new(env, token);
     token_client.transfer(&env.current_contract_address(), &payout_address, &balance);
-    #[cfg(any(test, feature = "invariants"))]
+    // INVARIANT (always on): flushing a merchant removes tokens from the vault.
     crate::invariants::assert_token_balance_invariant(env, token)?;
     Ok(balance)
 }
@@ -1278,18 +1641,31 @@ pub fn do_flush_payouts(env: &Env, merchant: Address, caller: Address) -> Result
     require_merchant_approved(env, &merchant)?;
     
     let schedule = get_payout_schedule(env, &merchant);
+    let now = env.ledger().timestamp();
 
-    // No schedule configured — nothing to do.
+    // No schedule configured — nothing to do.  Emit a check event so off-chain
+    // monitors can tell a successful no-op from a failed or dropped call.
     if schedule.cadence_seconds == 0 && schedule.min_payout == 0 {
+        emit_payout_schedule_checked(env, &merchant, PayoutCheckReason::NoSchedule, 0, now);
         return Ok(0);
     }
-
-    let now = env.ledger().timestamp();
 
     // Enforce cadence: enough time since last flush?
     if schedule.last_payout_at > 0
         && now.saturating_sub(schedule.last_payout_at) < schedule.cadence_seconds
     {
+        // Cadence has not elapsed — emit a check event carrying the next
+        // eligible payout time so monitors know when to retry.
+        let next_payout_at = schedule
+            .last_payout_at
+            .saturating_add(schedule.cadence_seconds);
+        emit_payout_schedule_checked(
+            env,
+            &merchant,
+            PayoutCheckReason::CadencePending,
+            next_payout_at,
+            now,
+        );
         return Err(Error::IntervalNotElapsed);
     }
 
@@ -1321,49 +1697,39 @@ pub fn do_flush_payouts(env: &Env, merchant: Address, caller: Address) -> Result
             caller,
             tokens_paid,
             timestamp: now,
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
     Ok(tokens_paid)
 }
 
-/// Update a subset of the merchant's configuration fields.
+/// Emit a `payout_schedule_checked` event for a no-op payout evaluation.
 ///
-/// Every argument is `Option`; `None` means "leave this field alone".
-///
-/// # Field mutability
-///
-/// | Field | Mutable while subscriptions are `Active`? |
-/// |-------|------------------------------------------|
-/// | `payout_address` | Yes |
-/// | `fee_bips` | **No** — see below |
-/// | `allowed_operations` | **No** — see below |
-/// | `is_active` | Yes |
-/// | `fee_address` | Yes |
-/// | `redirect_url` | Yes |
-/// | `is_paused` | Yes |
-///
-/// `fee_bips` and `allowed_operations` are **protected**: changing either
-/// while the merchant has at least one `Active` subscription returns
-/// `Error::InvalidStatusTransition` (code `4001`) and writes nothing. The
-/// rationale is consent, not convenience — those two fields change the terms
-/// of agreements subscribers entered while their subscriptions were running:
-/// a `fee_bips` change retroactively re-prices every live subscription, and
-/// clearing `OP_WITHDRAW` can strand merchant earnings behind subscriptions
-/// that can no longer release them.
-///
-/// Pause the subscriptions first, change the field, then resume. Only
-/// `Active` counts, so a merchant whose subscriptions are all `Paused`,
-/// `GracePeriod` or `Cancelled` can always change protected fields — which is
-/// precisely when it is safe to do so.
-///
-/// # Other errors
-///
-/// * `NotFound` — no config record for this merchant.
-/// * `InvalidFeeBips` — `fee_bips > MAX_FEE_BIPS`.
-/// * `InvalidOperations` — unknown bits in `allowed_operations`.
-/// * `MustAllowChargeOperation` — `OP_CHARGE` cleared from `allowed_operations`.
+/// This is the positive on-chain signal that distinguishes a successful
+/// "no payouts due" `flush_payouts` call from a failed or silently dropped
+/// transaction.  `next_payout_at` is the next eligible payout timestamp, or `0`
+/// when no schedule is configured.
+fn emit_payout_schedule_checked(
+    env: &Env,
+    merchant: &Address,
+    reason: PayoutCheckReason,
+    next_payout_at: u64,
+    now: u64,
+) {
+    env.events().publish(
+        (Symbol::new(env, "payout_schedule_checked"), merchant.clone()),
+        PayoutScheduleCheckedEvent {
+            merchant: merchant.clone(),
+            reason,
+            next_payout_at,
+            timestamp: now,
+            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+        },
+    );
+}
+
 pub fn update_merchant_config(
     env: &Env,
     merchant: Address,
@@ -1379,6 +1745,11 @@ pub fn update_merchant_config(
 
     let key = DataKey::MerchantConfig(merchant.clone());
     let mut config: MerchantConfig = env.storage().instance().get(&key).ok_or(Error::NotFound)?;
+
+    // Snapshot old values for the diff event before any field is mutated.
+    let old_payout_address = config.payout_address.clone();
+    let old_fee_bips = config.fee_bips;
+    let old_allowed_operations = config.allowed_operations;
 
     // Protected-field guard. Runs before any write so a rejection is a no-op.
     reject_protected_field_change(env, &merchant, &new_fee_bips, &new_allowed_operations)?;
@@ -1421,11 +1792,15 @@ pub fn update_merchant_config(
         (soroban_sdk::Symbol::new(env, "merchant_config_updated"),),
         MerchantConfigUpdatedEvent {
             merchant: merchant.clone(),
+            old_payout_address,
+            old_fee_bips,
+            old_allowed_operations,
             payout_address: config.payout_address.clone(),
             fee_bips: config.fee_bips,
             allowed_operations: config.allowed_operations,
             timestamp: config.last_updated,
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -1533,10 +1908,7 @@ pub fn do_rotate_merchant_address(
 
     // ── 5. Migrate MerchantSubs index and rewrite Subscription.merchant ───────
     let subs_key_old = DataKey::MerchantSubs(old_merchant.clone());
-    let subs_key_new = DataKey::MerchantSubs(new_merchant.clone());
-    let sub_ids: soroban_sdk::Vec<u32> = storage
-        .get(&subs_key_old)
-        .unwrap_or(soroban_sdk::Vec::new(env));
+    let sub_ids = get_merchant_subscription_ids(env, &old_merchant);
 
     let mut subscriptions_updated: u32 = 0;
     for sub_id in sub_ids.iter() {
@@ -1556,17 +1928,16 @@ pub fn do_rotate_merchant_address(
 
     if !sub_ids.is_empty() {
         let subs_key_new = DataKey::MerchantSubs(new_merchant.clone());
-        let mut new_sub_ids: soroban_sdk::Vec<u32> = storage
-            .get(&subs_key_new)
-            .unwrap_or(soroban_sdk::Vec::new(env));
+        let mut new_sub_ids = get_merchant_subscription_ids(env, &new_merchant);
         for id in sub_ids.iter() {
             if !new_sub_ids.contains(&id) {
                 new_sub_ids.push_back(id);
             }
         }
-        storage.set(&subs_key_new, &new_sub_ids);
+        set_merchant_subscription_ids(env, &new_merchant, &new_sub_ids);
     }
-    storage.remove(&subs_key_old);
+    env.storage().persistent().remove(&subs_key_old);
+    env.storage().instance().remove(&subs_key_old);
 
     // ── 6. Emit audit event after all state writes are complete ───────────────
     env.events().publish(
@@ -1577,6 +1948,7 @@ pub fn do_rotate_merchant_address(
             new_merchant,
             subscriptions_updated,
             timestamp: env.ledger().timestamp(),
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -1597,7 +1969,7 @@ pub fn do_emit_merchant_balance_snapshot(
     crate::admin::require_admin_auth(env, &admin)?;
 
     let balance = get_merchant_balance_by_token(env, &merchant, &token);
-    let earnings = get_merchant_token_earnings(env, &merchant, &token);
+    let earnings = get_merchant_token_earnings_raw(env, &merchant, &token);
     let accrued = earnings
         .accruals
         .interval
@@ -1621,7 +1993,8 @@ pub fn do_emit_merchant_balance_snapshot(
             refunded,
             ledger_sequence,
             timestamp,
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -1656,7 +2029,7 @@ pub fn do_emit_all_balances_snapshot(
                 seen.push_back(pair.clone());
 
                 let balance = get_merchant_balance_by_token(env, &pair.0, &pair.1);
-                let earnings = get_merchant_token_earnings(env, &pair.0, &pair.1);
+                let earnings = get_merchant_token_earnings_raw(env, &pair.0, &pair.1);
                 let accrued = earnings
                     .accruals
                     .interval
@@ -1678,7 +2051,8 @@ pub fn do_emit_all_balances_snapshot(
                     refunded,
                     ledger_sequence,
                     timestamp,
-                    schema_version: crate::types::EVENT_SCHEMA_VERSION,
+                    schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+                    contract_id: env.current_contract_address(),
                 };
 
                 env.events().publish(
@@ -1785,7 +2159,8 @@ pub fn do_register_plan(
             usage_enabled,
             lifetime_cap,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -1797,7 +2172,8 @@ pub fn do_register_plan(
 ///
 /// Deprecation is a one-way, idempotent operation: once deprecated a plan
 /// cannot be re-enabled. All existing subscriptions created from the plan
-/// continue to operate normally — only new subscription creation is blocked.
+/// remain recorded, but their future interval renewals are rejected. Only new
+/// subscription creation is blocked from the outset.
 ///
 /// # Arguments
 /// - `merchant`         — address that owns the plan; must authorise the call.
@@ -1849,7 +2225,8 @@ pub fn do_deprecate_plan(
             plan_id,
             merchant,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -1912,12 +2289,11 @@ pub fn register_sub_account(
     label: Symbol,
 ) -> Result<(), Error> {
     merchant.require_auth();
+    require_merchant_approved(env, &merchant)?;
 
     // Reject empty labels
-    let label_str = label.to_str(env);
-    if label_str.len() == 0 {
-        return Err(Error::InvalidInput);
-    }
+    // `Symbol` values are non-empty by construction (Soroban rejects empty
+    // symbols), so no separate empty-label check is required.
 
     // Ensure merchant config exists (merchant must be initialized)
     let _config = get_merchant_config(env, merchant.clone()).ok_or(Error::NotFound)?;
@@ -1948,7 +2324,8 @@ pub fn register_sub_account(
             merchant: merchant.clone(),
             label: label.clone(),
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
@@ -2046,7 +2423,7 @@ pub fn withdraw_sub_account_funds(
     env.storage().instance().set(&bal_key, &new_balance);
 
     // EFFECTS: Update parent earnings (withdrawal tracked at parent level)
-    let mut earnings = get_merchant_token_earnings(env, &merchant, &token_addr);
+    let mut earnings = get_merchant_token_earnings_raw(env, &merchant, &token_addr);
     earnings.withdrawals = earnings
         .withdrawals
         .checked_add(amount)
@@ -2068,15 +2445,15 @@ pub fn withdraw_sub_account_funds(
             amount,
             remaining_balance: new_balance,
             timestamp: env.ledger().timestamp(),
-            schema_version: crate::types::EVENT_SCHEMA_VERSION,
+            schema_version: crate::types::BASE_EVENT_SCHEMA_VERSION,
+            contract_id: env.current_contract_address(),
         },
     );
 
     // INTERACTION: Transfer tokens to merchant
     token_client.transfer(&contract, &merchant, &amount);
 
-    // INVARIANT (test/CI only)
-    #[cfg(any(test, feature = "invariants"))]
+    // INVARIANT (always on)
     crate::invariants::assert_token_balance_invariant(env, &token_addr)?;
 
     Ok(())

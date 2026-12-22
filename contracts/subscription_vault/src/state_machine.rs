@@ -26,6 +26,8 @@ pub fn can_transition(from: &SubscriptionStatus, to: &SubscriptionStatus) -> boo
             | (Paused, Cancelled)
             | (Paused, Expired)
             | (InsufficientBalance, Active)
+            // Auto-cancellation after the configured maximum number of consecutive
+            // failed charges uses this standard transition (see `charge_core`).
             | (InsufficientBalance, Cancelled)
             | (InsufficientBalance, Expired)
             | (InsufficientBalance, Paused)
@@ -53,6 +55,11 @@ pub fn validate_status_transition(
 /// Validates and applies a status transition atomically.
 ///
 /// `current` is only mutated on success; on error it is left unchanged.
+///
+/// Note: auto-cancellation triggered by exceeding the admin-configured maximum
+/// number of consecutive failed charges is performed by `charge_core` using the
+/// standard `InsufficientBalance -> Cancelled` transition; no special-case path
+/// exists in the transition matrix.
 pub fn transition_to(
     current: &mut SubscriptionStatus,
     next: SubscriptionStatus,

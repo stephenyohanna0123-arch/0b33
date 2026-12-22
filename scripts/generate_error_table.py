@@ -109,10 +109,7 @@ REMEDIATION: dict[str, tuple[str, str, bool]] = {
     "MerchantPaused":                 ("Retry only after merchant pause is removed (unpause_merchant).", "MerchantUnpausedEvent", False),
     "Reentrancy":                     ("Treat as a security failure; investigate calling path immediately.", "—", False),
     "NotInGracePeriod":               ("Refresh state; a grace-period buyout is only legal when status == GracePeriod.", "—", False),
-    "TimelockNotElapsed":             ("Wait until the scheduled effective timestamp; this is a timelock, not an error condition.", "TreasuryChangeScheduledEvent", False),
-    "VacationActive":                 ("Retry after the merchant vacation window ends or the merchant calls unpause_merchant.", "MerchantUnpausedEvent", False),
-    "UsageLimitsRequired":            ("Call configure_usage_limits for this subscription before charging usage.", "UsageLimitsConfiguredEvent", False),
-    "EmergencyWithdrawInvalidState":  ("Refresh subscription state; emergency withdraw is only valid from the states the policy allows.", "—", False),
+    "PlanDeprecated":                 ("Migrate the subscription to a non-deprecated plan before charging again.", "ChargeFailureEvent", False),
     # Accounting
     "InsufficientBalance":            ("Retry only after subscriber deposits funds via deposit_funds.", "FundsDepositedEvent", False),
     "InsufficientPrepaidBalance":     ("Top up subscription via deposit_funds, then retry.", "FundsDepositedEvent", False),
@@ -122,6 +119,7 @@ REMEDIATION: dict[str, tuple[str, str, bool]] = {
     "OracleNotConfigured":            ("Admin must call set_oracle_config with a valid oracle address.", "OracleConfigUpdatedEvent", False),
     "OraclePriceUnavailable":         ("Retry only after oracle data feed recovers.", "OracleChargeResolvedEvent", False),
     "OraclePriceStale":               ("Retry only after a fresh oracle quote is published.", "OracleChargeResolvedEvent", False),
+    "AccountingInvariantViolation":   ("Treat as a critical accounting failure: the vault's live token balance is below its accounted total. Pause writes and investigate reconciliation (get_token_reconciliation) before retrying. Emitted by invariants::assert_token_balance_invariant on the charge/withdraw paths; the transaction is reverted (fail-closed). Not user-retriable.", "—", False),
     "OracleDeviationTooHigh":         ("Treat as terminal; the oracle price deviated past the circuit-breaker threshold. Investigate the price feed before retrying.", "OracleChargeResolvedEvent", False),
     "ProtocolFeeTooHigh":            ("Fix protocol_fee_bps to be at most MAX_PROTOCOL_FEE_BIPS.", "ProtocolFeeUpdatedEvent", False),
     "SelfReferralNotAllowed":        ("Use a different inviter address; an account cannot refer itself.", "—", False),
@@ -137,6 +135,7 @@ REMEDIATION: dict[str, tuple[str, str, bool]] = {
     "UsageCapExceeded":               ("Retry only after new billing period begins or cap is raised.", "UsageLimitsConfiguredEvent", False),
     "BurstLimitExceeded":             ("Retry after burst_min_interval_secs elapses.", "UsageLimitsConfiguredEvent", False),
     "SubscriberRateLimited":         ("Retry after the subscriber creation rate window resets; check get_subscriber_create_window.", "—", False),
+    "IdemBufferFull":                 ("All 64 idempotency slots are occupied by live (non-expired) entries. Wait until the oldest entry's TTL elapses (up to 7 days from its insertion timestamp) before retrying. Under normal billing cadences this error cannot occur; if seen, investigate abnormally high charge frequency on this subscription.", "—", False),
     # Merchant config
     "InvalidFeeBips":                 ("Fix fee_bips to be in range [0, 10000].", "MerchantConfigUpdatedEvent", False),
     "InvalidOperations":              ("Fix allowed_operations bitmap to use only valid OP_* bits.", "MerchantConfigUpdatedEvent", False),
@@ -163,6 +162,7 @@ REMEDIATION: dict[str, tuple[str, str, bool]] = {
     "DisputeAlreadyResponded":        ("Dispute is not in `Open` status; cannot respond twice.", "DisputeRespondedEvent", False),
     "DisputeOverpay":                  ("Fix the resolution split so total disbursed does not exceed the escrowed amount.", "DisputeResolvedEvent", False),
     "SubscriberHasOpenDisputes":      ("Resolve the subscriber's open disputes before requesting blocklist removal.", "DisputeResolvedEvent", False),
+    "DisputeAmountExceedsMerchantBalance": ("Fix the dispute resolution amount; merchant balance is insufficient to cover the payout.", "DisputeResolvedEvent", False),
     # Subscription transfer (11000-11099)
     "TransferIntentNotFound":         ("Verify transfer initiation or expiry before retrying.", "—", False),
     "TransferIntentExpired":          ("Transfer intent has expired; initiate a new transfer.", "—", False),
@@ -224,13 +224,23 @@ class Variant(NamedTuple):
 # Step 1 – Parse types.rs
 # ---------------------------------------------------------------------------
 
-# Matches variants like:
-#   /// Some doc comment
+# Matches the name/code pair of a variant definition, e.g.:
 #   SomeVariant = 1234,
+#   SomeVariant { field: u32 } = 1234,
+#   SomeVariant(u32) = 1234,
+# The surrounding variant text may span multiple lines; this allowlist regex is
+# applied to the accumulated variant block rather than a single line.
 _VARIANT_RE = re.compile(
-    r"///\s*(?P<doc>[^\n]+)\n\s+(?P<name>[A-Z][A-Za-z0-9]+)\s*=\s*(?P<code>\d+)",
-    re.MULTILINE,
+    r"(?P<name>[A-Z][A-Za-z0-9]+)\s*(?:[({][^)}]*[)}])?\s*=\s*(?P<code>\d+)",
+    re.DOTALL,
 )
+
+# Matches a single doc-comment line (leading `///`).
+_DOC_LINE_RE = re.compile(r"^\s*///\s?(?P<doc>.*)$")
+
+# Matches an attribute line (e.g. `#[deprecated]`, `#[cfg(...)]`).
+_ATTR_LINE_RE = re.compile(r"^\s*#\[")
+=======
 
 # Category ranges
 _CATEGORY_RANGES = [
@@ -274,15 +284,94 @@ def parse_variants(types_rs: Path) -> list[Variant]:
     body = enum_match.group(1)
 
     variants: list[Variant] = []
-    for m in _VARIANT_RE.finditer(body):
+    for block in _split_variant_blocks(body):
+        m = _VARIANT_RE.search(block)
+        if not m:
+            continue
         name = m.group("name")
         code = int(m.group("code"))
-        doc = m.group("doc").strip()
+        doc = _extract_doc(block)
         cat = _category(code)
         _, _, deprecated = REMEDIATION.get(name, ("", "", False))
         variants.append(Variant(name=name, code=code, category=cat, doc=doc, deprecated=deprecated))
 
     return sorted(variants, key=lambda v: v.code)
+
+
+def _extract_doc(block: str) -> str:
+    """Join all `///` doc-comment lines in a variant block into one string."""
+    parts: list[str] = []
+    for line in block.splitlines():
+        m = _DOC_LINE_RE.match(line)
+        if m:
+            parts.append(m.group("doc").strip())
+    return " ".join(p for p in parts if p)
+
+
+def _split_variant_blocks(body: str) -> list[str]:
+    """Split an enum body into per-variant blocks.
+
+    A variant block starts at its first doc comment / attribute / identifier
+    line and ends once the variant definition is complete: the trailing comma
+    after the code (or after a closing brace/paren) has been seen, or the next
+    variant begins.  This lets variants span multiple lines, e.g.::
+
+        /// Doc line one
+        /// Doc line two
+        SomeVariant {
+            field: u32,
+        } = 1234,
+    """
+    blocks: list[str] = []
+    current: list[str] = []
+    depth = 0  # nesting depth of `{`/`(`/`[` within the current variant
+    seen_code = False
+
+    def _flush() -> None:
+        nonlocal current, depth, seen_code
+        if current:
+            blocks.append("\n".join(current))
+        current = []
+        depth = 0
+        seen_code = False
+
+    for line in body.splitlines():
+        stripped = line.strip()
+
+        # Skip blank lines and pure comment lines that are not doc comments.
+        if not stripped:
+            if current:
+                current.append(line)
+            continue
+
+        is_doc = bool(_DOC_LINE_RE.match(line))
+        is_attr = bool(_ATTR_LINE_RE.match(line))
+
+        # A new doc comment or attribute after a completed variant starts a
+        # fresh block.
+        if (is_doc or is_attr) and seen_code and depth == 0:
+            _flush()
+
+        current.append(line)
+
+        # Track nesting depth, ignoring braces inside doc comments.
+        if not is_doc:
+            depth += stripped.count("{") + stripped.count("(") + stripped.count("[")
+            depth -= stripped.count("}") + stripped.count(")") + stripped.count("]")
+            if depth < 0:
+                depth = 0
+
+        # Detect the numeric code assignment for this variant.
+        if not seen_code and _VARIANT_RE.search(line):
+            seen_code = True
+
+        # A variant is complete once its code is seen, nesting is balanced, and
+        # the line ends with a trailing comma (or the block is closed).
+        if seen_code and depth == 0 and stripped.endswith(","):
+            _flush()
+
+    _flush()
+    return blocks
 
 
 # ---------------------------------------------------------------------------

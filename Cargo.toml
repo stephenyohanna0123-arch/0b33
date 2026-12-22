@@ -2,6 +2,11 @@
 members = ["contracts/subscription_vault"]
 resolver = "2"
 
+[workspace.dependencies]
+# Keep SDK upgrades deliberate: change this exact version in a dedicated,
+# reviewed dependency-update PR and validate the WASM against its protocol.
+soroban-sdk = "=22.0.10"
+
 [profile.dev]
 debug = 0
 

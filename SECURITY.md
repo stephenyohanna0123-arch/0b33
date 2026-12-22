@@ -43,6 +43,21 @@ code in this repository, including:
 
 **Do not open a public GitHub issue for security vulnerabilities.**
 
+### Contact methods at a glance
+
+| Channel | Address / link | When to use |
+|---------|----------------|-------------|
+| **Preferred** — GitHub Private Security Advisory | `https://github.com/Stellabill/0b33/security/advisories/new` | Always, if you have a GitHub account |
+| **Fallback** — Email | `security@stellabill.io` | If you cannot use GitHub advisories |
+
+### Response SLA commitment
+
+We acknowledge **every** vulnerability report within **48 hours** of receipt
+(**24 hours** for Critical-severity reports). Acknowledgement means a human has
+read the report and confirmed receipt — not an automated reply. The full
+severity-based acknowledgement, status-update, and resolution targets are
+listed in the [Response SLAs](#response-slas) table below.
+
 ### Preferred channel — GitHub Private Security Advisory
 
 1. Go to **Security → Advisories → New draft security advisory** on this repo:
@@ -92,6 +107,12 @@ Algorithm: Ed25519 / Curve25519
 
 All times are business days (UTC). If we cannot meet a deadline we will notify
 you with a revised estimate before the deadline passes.
+
+**Overall commitment:** regardless of severity, we commit to providing a
+substantive response to every valid report, including a confirmed assessment
+and either a remediation plan or a documented decision, within **90 days** of
+the initial report. This is the outer limit; the severity-based targets above
+apply where they are shorter.
 
 ---
 
@@ -179,6 +200,8 @@ preserve evidence, and notify us so we can assess and mitigate impact.
 > then, we offer **discretionary rewards** based on severity and quality of
 > report, paid in USDC on Stellar.
 
+A link to the formal bug bounty program will be added here when it launches.
+
 | Severity | Indicative reward |
 |----------|-----------------|
 | **Critical** — direct loss of subscriber or merchant funds | Up to $20 000 |
@@ -205,3 +228,5 @@ handle, or anonymously) will be listed here after disclosure.
 | Date | Change |
 |------|--------|
 | 2026-07-30 | Initial policy — issue #856 |
+| 2026-10-22 | Added overall 90-day response commitment and bounty program link note — issue #461 |
+| 2026-11-05 | Made disclosure channels and response SLA explicit (advisory link, fallback email, 48 h / 24 h acknowledgement) — issue #747 |

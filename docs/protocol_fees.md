@@ -73,6 +73,14 @@ If `fee_bps > 0` but no treasury address is stored (e.g. `set_protocol_fee` was 
 | Usage       | `charge_usage_one`    | ✓           |
 | One-off     | `do_charge_one_off`   | ✓           |
 
+## Cancellation before the next interval charge
+
+When a subscription is cancelled mid-interval, the fee earned so far is
+prorated by active seconds (paused time is excluded), credited to the treasury,
+and deducted from the cancellation refund. This settles the fee that would
+otherwise remain uncollected until the next interval charge. A fee is not
+deducted when no treasury or fee rate is configured.
+
 ## Security notes
 
 - Fee computation uses integer arithmetic with no external calls; no reentrancy risk.

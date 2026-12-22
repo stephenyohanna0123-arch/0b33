@@ -51,6 +51,38 @@ fn test_cancellation_creates_escrow_and_does_not_refund() {
 }
 
 #[test]
+fn cancellation_deducts_unbilled_prorated_protocol_fee() {
+    let test_env = TestEnv::default();
+    let (id, subscriber, _) =
+        fixtures::create_subscription(&test_env.env, &test_env.client, SubscriptionStatus::Active);
+    let treasury = Address::generate(&test_env.env);
+    test_env
+        .client
+        .set_protocol_fee(&test_env.admin, &treasury, &500);
+    test_env.stellar_token_client().mint(&subscriber, &PREPAID);
+    test_env
+        .client
+        .deposit_funds(&id, &PREPAID, &None::<soroban_sdk::BytesN<32>>);
+
+    let started_at = test_env.env.ledger().timestamp();
+    test_env
+        .env
+        .ledger()
+        .set_timestamp(started_at + INTERVAL / 2);
+    test_env.client.cancel_subscription(&id, &subscriber);
+
+    let earned_fee = AMOUNT * 500 / 10_000 / 2;
+    let escrow = test_env.client.get_cancellation_escrow(&id);
+    assert_eq!(escrow.amount, PREPAID - earned_fee);
+    assert_eq!(
+        test_env
+            .client
+            .get_merchant_balance_by_token(&treasury, &test_env.token),
+        earned_fee
+    );
+}
+
+#[test]
 fn test_cancellation_escrow_opened_event() {
     let (test_env, id, subscriber, merchant) = setup_cancelled_with_balance();
 

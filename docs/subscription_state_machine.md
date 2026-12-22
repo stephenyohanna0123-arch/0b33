@@ -32,7 +32,7 @@ pub fn transition_to(
 
 ## States
 
-The subscription can be in one of four states:
+The subscription can be in one of seven states:
 
 | State | Description | Entry Conditions |
 |-------|-------------|------------------|
@@ -41,6 +41,8 @@ The subscription can be in one of four states:
 | **Cancelled** | Subscription is permanently terminated | Cancelled from Active, Paused, or InsufficientBalance |
 | **InsufficientBalance** | Subscription cannot be charged until explicitly resumed | Can follow `GracePeriod` expiration, or be set by self-managed interface in test setup |
 | **GracePeriod** | Temporary window after an insufficient-balance charge during which a top-up and charge may recover to Active | Entered when `charge_subscription` on `Active` has insufficient funds and grace period is configured |
+| **Expired** | Subscription's expiration bound has elapsed; terminal except for archival | Automatically set when an entrypoint detects an elapsed expiration bound |
+| **Archived** | Archived subscription retained in reduced, read-only form | Archived from Cancelled or Expired |
 
 ## State Diagram
 
@@ -73,7 +75,7 @@ Grace period is managed by charge flow on `Active` subscriptions.
 
 - `Active` → `GracePeriod`: on `charge_subscription()` failure due to insufficient prepaid balance, only when grace period config > 0.
 - `GracePeriod` entry timestamp is recorded as `due_timestamp = last_payment_timestamp + interval_seconds`.
-- `GracePeriod` remains allowed for all pause/cancel paths accepted by state machine.
+- `GracePeriod` may be cancelled, but cannot be paused; `pause_subscription()` returns `Error::InvalidStatusTransition`.
 - `GracePeriod` → `InsufficientBalance`: when current ledger `now` is at or past `grace_start_timestamp + grace_period` and charge still fails.
 - `GracePeriod` → `Active`: on successful deferred charge while still in grace window.
 
@@ -111,9 +113,11 @@ Grace period is managed by charge flow on `Active` subscriptions.
 | Cancelled | InsufficientBalance | Terminal state - no changes allowed |
 | Cancelled | GracePeriod | Terminal state - no changes allowed |
 | Cancelled | Expired | Must transition to Archived instead |
+| Expired | Active | Terminal state - expired subscriptions cannot be resumed or recharged |
 | Archived | *any* | Final terminal state - completely immutable |
 | Paused | InsufficientBalance | Cannot fail charge on paused subscription |
 | InsufficientBalance | Paused | Must either fund and resume, or cancel |
+| GracePeriod | Paused | Pause is only supported from Active; resume or cancel during grace |
 | Active | Archived | Must go through Cancelled or Expired first |
 | Paused | Archived | Must go through Cancelled or Expired first |
 | GracePeriod | Archived | Must go through Cancelled or Expired first |

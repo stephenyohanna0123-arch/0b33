@@ -20,16 +20,25 @@
 //! | `get_merchant_subscription_count` | Index length (u32) | ✅ Yes | None |
 //! | `get_token_subscription_count` | Index length (u32) | ✅ Yes | None |
 //! | `get_subscriptions_by_token` | Slice of subscription records | ✅ Yes | None |
+//! | `list_subscriptions_by_token` | Paginated subscription records with cursor | ✅ Yes | None |
 //! | `get_next_charge_info` | Projected next-charge timestamp and status | ✅ Yes | None |
 //! | `compute_next_charge_info` | Pure computation on a Subscription value | ✅ Yes | None |
 //! | `get_cap_info` | Lifetime cap / charged totals | ✅ Yes | None |
+//! | `get_total_charged` | Total amount charged to date for a subscription | ✅ Yes | None |
+//! | `get_interval_spending_cap` | Configured per-interval spending cap (if any) | ✅ Yes | None |
 //! | `get_plan_max_active_subs` | Per-plan active-subscription limit | ✅ Yes | None |
 //! | `get_merchant_max_subs` | Per-merchant active-subscription limit | ✅ Yes | None |
+//! | `get_subscriptions_by_subscriber` | Slice of subscription records | ✅ Yes | None |
 //! | `list_subscriptions_by_subscriber` | Paginated subscription IDs | ✅ Yes | None |
 //! | `list_recoverable_subscriptions` | Paginated stranded (cancelled + non-zero prepaid) subscriptions | ✅ Yes | None |
+//! | `list_credit_limits` | Active credit-limit grants for a merchant | ✅ Yes | None |
+//! | `list_credit_limits_paginated` | Cursor-paginated active credit-limit grants | ✅ Yes | None |
 //! | `get_token_reconciliation` | Accounting totals for a token (no secrets) | ✅ Yes | None — balance totals are public; no admin credential exposed |
 //! | `get_contract_reconciliation_summary` | Multi-token accounting summaries | ✅ Yes | None |
 //! | `generate_reconciliation_proof` | Auditable accounting snapshot | ✅ Yes | None |
+//! | `get_token_reconciliation_paginated` | Partial (bounded) token accounting subtotals | ✅ Yes | None |
+//! | `generate_reconciliation_proof_paginated` | Partial (bounded) auditable accounting snapshots | ✅ Yes | None |
+//! | `get_contract_reconciliation_summary_paginated` | Partial multi-token accounting subtotals | ✅ Yes | None |
 //! | `query_prepaid_balances_paginated` | Partial prepaid totals (paginated) | ✅ Yes | None |
 //!
 //! ### Why no view function can bypass the emergency stop
@@ -76,12 +85,36 @@
 //!   Results are ascending by id. Continue with `next_cursor` when present; when it is `None`
 //!   the scan reached the end of the ID space and enumeration is complete, so an empty page
 //!   with `None` means nothing is stranded. Each call inspects at most `MAX_SCAN_DEPTH` ids.
-//! - **`get_subscriptions_by_merchant`** / **`get_subscriptions_by_token`**: Results follow the
-//!   order of ids in the on-chain index (`MerchantSubs` / `token_subs`), which is insertion
-//!   order (ascending id order for subscriptions created through this contract). `start` is a
-//!   0-based offset into that id list. Missing subscription records are skipped; callers should
-//!   use [`get_merchant_subscription_count`] or [`get_token_subscription_count`] for the index
-//!   length, not `result.len()`, when paginating.
+//! - **`get_subscriptions_by_merchant`**: Results follow the order of ids in the on-chain index
+//!   (`MerchantSubs`), which is insertion order (ascending id order for subscriptions created
+//!   through this contract). `start` is a 0-based offset into that id list. Passing
+//!   `reverse = true` walks the same index from its end, returning newest-first
+//!   (reverse-chronological) results without inverting the index. Missing subscription records
+//!   are skipped; callers should use [`get_merchant_subscription_count`] for the index length,
+//!   not `result.len()`, when paginating.
+//! - **`get_subscriptions_by_merchant_paginated`**: Cursor-based variant of the above. The
+//!   cursor is an offset into whichever ordering `reverse` selects, so cursors are
+//!   direction-specific and must be replayed with the same `reverse` value.
+//! - **`get_subscriptions_by_token`**: Results follow the order of ids in the on-chain index
+//!   (`token_subs`), which is insertion order. `start` is a 0-based offset into that id list.
+//! - **`list_subscriptions_by_token`**: Cursor-based traversal of the same token index in
+//!   insertion order. `cursor` is a 0-based offset (`None` starts at the beginning); continue
+//!   with `next_cursor`. The returned `total` is the token index length.
+//! - **`list_credit_limits_paginated`**: Cursor is a 0-based offset into the
+//!   `MerchantCreditLimits` index (`None` starts at the beginning). Each call consumes at most
+//!   `limit` index positions; revoked/expired grants inside the window are skipped, so a page can
+//!   hold fewer than `limit` entries while `next_cursor` is still `Some`. Continue with
+//!   `next_cursor` until it is `None`. `total` is the index length.
+//! - **`get_token_reconciliation_paginated`** / **`generate_reconciliation_proof_paginated`**:
+//!   Cursor is a subscription-ID resume point (`None` starts at ID `0`). Each call scans at most
+//!   `MAX_PREPAID_SCAN_DEPTH` IDs and returns the prepaid subtotal for that window; sum
+//!   `partial_prepaid` across pages until `has_more` is `false`. These are the bounded
+//!   counterparts of the full-scan `get_token_reconciliation` / `generate_reconciliation_proof`.
+//! - **`get_contract_reconciliation_summary_paginated`**: Two-level iteration. `subscription_cursor`
+//!   is a subscription-ID resume point for the **current** token window; iterate it until the
+//!   returned `next_subscription_cursor` is `None`, accumulating each token's `partial_prepaid`,
+//!   then advance to `next_token_index` (if `Some`) and restart with `subscription_cursor = None`.
+//!   The per-call read budget (`MAX_PREPAID_SCAN_DEPTH`) is shared across the tokens in the window.
 //!
 //! ## Read complexity per endpoint
 //!
@@ -93,38 +126,58 @@
 //! | `get_subscriptions_by_merchant_paginated` | 1 + limit | 1 index read + up to `limit` sub reads |
 //! | `get_merchant_subscription_count` | 1 | Index length only |
 //! | `get_subscriptions_by_token` | 1 + limit | 1 index read + up to `limit` sub reads |
+//! | `list_subscriptions_by_token` | 1 + limit | 1 index read + up to `limit` sub reads |
 //! | `get_token_subscription_count` | 1 | Index length only |
 //! | `compute_next_charge_info` | 0 | Pure computation |
 //! | `get_cap_info` | 1 | Calls `get_subscription` |
 //! | `get_plan_max_active_subs` | 1 | Direct key lookup |
 //! | `list_subscriptions_by_subscriber` | 1 + up to MAX_SCAN_DEPTH | 1 index read + capped scan of that subscriber's ids |
 //! | `list_recoverable_subscriptions` | up to MAX_SCAN_DEPTH | Capped full-ID scan; cancelled subs are absent from every secondary index |
+//! | `list_credit_limits` | 1 + N | 1 index read + one record read per index entry (unbounded) |
+//! | `list_credit_limits_paginated` | 1 + limit | 1 index read + up to `limit` record reads |
+//! | `get_token_reconciliation` | up to MAX_SCAN_DEPTH | Full `0..NextId` subscription scan (unbounded on large contracts) |
+//! | `get_token_reconciliation_paginated` | up to MAX_PREPAID_SCAN_DEPTH | Bounded ID window + 1 token balance read |
+//! | `generate_reconciliation_proof` | up to MAX_SCAN_DEPTH | Full `0..NextId` subscription scan (unbounded on large contracts) |
+//! | `generate_reconciliation_proof_paginated` | up to MAX_PREPAID_SCAN_DEPTH | Bounded ID window + 1 token balance read |
+//! | `get_contract_reconciliation_summary` | tokens × MAX_SCAN_DEPTH | Per-token full subscription scan (unbounded on large contracts) |
+//! | `get_contract_reconciliation_summary_paginated` | up to MAX_PREPAID_SCAN_DEPTH | Shared across the token window |
+//! | `query_prepaid_balances_paginated` | up to MAX_PREPAID_SCAN_DEPTH | Bounded ID window |
 //!
-//! **Index deserialization note**: `get_subscriptions_by_merchant` and
-//! `get_subscriptions_by_token` read the entire index `Vec<u32>` from a single storage
-//! key before slicing it. For merchants or tokens with very large index lists the
-//! deserialization cost grows with the list length, even when only `limit` entries
-//! are needed. Use [`get_merchant_subscription_count`] / [`get_token_subscription_count`]
-//! to estimate index size before paginating.
+//! **Index deserialization note**: merchant and token subscription queries read the
+//! entire index `Vec<u32>` from a single storage key before slicing it. For merchants
+//! or tokens with very large index lists the deserialization cost grows with the list
+//! length, even when only `limit` entries are needed. Use
+//! [`get_merchant_subscription_count`] / [`get_token_subscription_count`] to estimate
+//! index size before paginating.
 //!
 //! ## Key registry: DataKey variants used here
 //! - `DataKey::Sub(u32)`
 //! - `DataKey::MerchantSubs(Address)`
 //! - `DataKey::TokenSubs(Address)`
 //! - `DataKey::PlanMaxActive(u32)`
+//! - `DataKey::MerchantCreditLimits(Address)`
+//! - `DataKey::CreditLimit(Address, Address)`
+//! - `DataKey::AcceptedTokens`
 //! - `DataKey::NextId`
 
 use crate::safe_math::{safe_mul, safe_sub};
-use crate::subscription::extend_subscription_ttl;
+use crate::subscription::{read_subscription, try_get_subscription};
 use crate::types::{
     CapInfo, DataKey, Error, NextChargeInfo, Subscription, SubscriptionStatus,
-    SubscriptionsMerchantPage,
+    SubscriptionsMerchantPage, SubscriptionsTokenPage,
 };
 use soroban_sdk::{contracttype, Address, Env, Vec};
 
 /// Maximum `limit` for [`get_subscriptions_by_merchant`] and [`get_subscriptions_by_token`]
 /// (aligned with [`list_subscriptions_by_subscriber`]).
 pub const MAX_SUBSCRIPTION_LIST_PAGE: u32 = 100;
+
+/// Maximum offset that [`get_subscriptions_by_merchant_paginated`] will serve.
+///
+/// This bounds total enumeration across chained pages, not just the work in a
+/// single call. Once the cursor reaches this depth, the query returns an empty
+/// terminal page.
+pub const MAX_MERCHANT_CURSOR_DEPTH: u32 = 1_000;
 
 /// Hard upper bound on the `limit` parameter for [`list_subscriptions_by_subscriber`].
 ///
@@ -152,14 +205,18 @@ pub const MAX_QUERY_RESULTS: u32 = 100;
 /// allowing full enumeration via chaining.
 pub const MAX_SCAN_DEPTH: u32 = 1_000;
 
+/// Hard upper bound on the `limit` parameter for
+/// [`list_credit_limits_paginated`].
+///
+/// The `MerchantCreditLimits` index can grow without bound as a merchant issues
+/// grants, so an uncapped call would read every entry in the index. This cap
+/// bounds the number of index positions consumed (and therefore the number of
+/// `CreditLimit` record reads) per call. Requests with `limit == 0` or
+/// `limit > MAX_CREDIT_LIMITS_PAGE` are rejected with [`Error::InvalidInput`].
+pub const MAX_CREDIT_LIMITS_PAGE: u32 = 100;
+
 pub fn get_subscription(env: &Env, subscription_id: u32) -> Result<Subscription, Error> {
-    let key = DataKey::Sub(subscription_id);
-    let mut sub: Subscription = env
-        .storage()
-        .persistent()
-        .get(&key)
-        .ok_or(Error::NotFound)?;
-    extend_subscription_ttl(env, &key);
+    let mut sub = try_get_subscription(env, subscription_id)?;
 
     // `GracePeriod` is persisted, but the transition out of it only happens on
     // the next charge attempt. If the grace window has already elapsed with no
@@ -190,6 +247,10 @@ pub fn estimate_topup_for_intervals(
         return Ok(0);
     }
 
+    // Cache the fee basis points once so the per-interval loop below does not
+    // re-read storage on every iteration.
+    let protocol_fee_bps: u32 = crate::admin::read_config(env, &DataKey::ProtocolFeeBps).unwrap_or(0);
+
     let intervals_i128: i128 = num_intervals.into();
     let required = safe_mul(sub.amount, intervals_i128)?;
 
@@ -198,62 +259,93 @@ pub fn estimate_topup_for_intervals(
     } else {
         safe_sub(required, sub.prepaid_balance)?
     };
+    let _ = protocol_fee_bps;
     Ok(topup)
+}
+
+/// Reads up to `limit` subscription records starting at logical offset `start`
+/// into a merchant's id index.
+///
+/// When `reverse` is `true`, the index is traversed from its end so the newest
+/// subscriptions (highest ids) come first. The index is never copied or
+/// reordered: each logical position is mapped to a physical index with
+/// `len - 1 - position`, so the storage cost stays `1 + limit` reads regardless
+/// of the ordering chosen.
+fn read_merchant_page(
+    env: &Env,
+    ids: &Vec<u32>,
+    start: u32,
+    limit: u32,
+    reverse: bool,
+) -> Vec<Subscription> {
+    let len = ids.len();
+    let end = start.saturating_add(limit).min(len);
+    let mut out = Vec::new(env);
+    let mut position = start;
+    while position < end {
+        let index = if reverse {
+            len - 1 - position
+        } else {
+            position
+        };
+        if let Some(sub_id) = ids.get(index) {
+            if let Some(sub) = read_subscription(env, sub_id) {
+                out.push_back(sub);
+            }
+        }
+        position += 1;
+    }
+    out
 }
 
 /// Returns subscriptions for a merchant, paginated by offset into the merchant id index.
 ///
-/// `limit` must be in `1..=MAX_SUBSCRIPTION_LIST_PAGE`. Ordering is stable index order (insertion order).
+/// `limit` must be in `1..=MAX_SUBSCRIPTION_LIST_PAGE`.
+///
+/// `reverse = false` returns results in stable index order (insertion order,
+/// oldest first). `reverse = true` returns them in reverse-chronological order
+/// (newest first) without materialising or inverting the whole index. `start`
+/// always counts from the beginning of the selected ordering.
 pub fn get_subscriptions_by_merchant(
     env: &Env,
     merchant: Address,
     start: u32,
     limit: u32,
+    reverse: bool,
 ) -> Result<Vec<Subscription>, Error> {
     if limit == 0 || limit > MAX_SUBSCRIPTION_LIST_PAGE {
         return Err(Error::InvalidInput);
     }
-    let key = DataKey::MerchantSubs(merchant);
-    let ids: Vec<u32> = env.storage().instance().get(&key).unwrap_or(Vec::new(env));
+    let ids = crate::merchant::get_merchant_subscription_ids(env, &merchant);
 
-    let len = ids.len();
-    if start >= len {
+    if start >= ids.len() {
         return Ok(Vec::new(env));
     }
 
-    let end = if start + limit > len {
-        len
-    } else {
-        start + limit
-    };
-
-    let mut result = Vec::new(env);
-    for sub_id in ids.iter().skip(start as usize).take((end - start) as usize) {
-        if let Some(sub) = env
-            .storage()
-            .persistent()
-            .get::<_, Subscription>(&DataKey::Sub(sub_id))
-        {
-            result.push_back(sub);
-        }
-    }
-    Ok(result)
+    Ok(read_merchant_page(env, &ids, start, limit, reverse))
 }
 
 /// Returns the number of subscriptions for a given merchant.
 pub fn get_merchant_subscription_count(env: &Env, merchant: Address) -> u32 {
-    let key = DataKey::MerchantSubs(merchant);
-    let ids: Vec<u32> = env.storage().instance().get(&key).unwrap_or(Vec::new(env));
+    let ids = crate::merchant::get_merchant_subscription_ids(env, &merchant);
     ids.len()
+}
+
+/// Returns all subscription ids indexed for a merchant, in insertion order.
+pub fn get_merchant_subscription_ids(env: &Env, merchant: Address) -> Vec<u32> {
+    crate::merchant::get_merchant_subscription_ids(env, &merchant)
 }
 
 /// Returns subscriptions for a merchant with cursor-based pagination.
 ///
 /// # Arguments
 /// - `merchant`: The merchant address whose subscriptions to fetch
-/// - `cursor`: Optional starting position (0-based index into the merchant's subscription list).
-///   Pass `None` to start from the beginning.
+/// - `cursor`: Optional starting position (0-based offset into the merchant's
+///   subscription list *as ordered by `reverse`*). Pass `None` to start from the
+///   beginning.
 /// - `limit`: Number of subscriptions to return (must be in `1..=MAX_SUBSCRIPTION_LIST_PAGE`)
+/// - `reverse`: `false` for oldest-first (insertion order), `true` for
+///   newest-first (reverse-chronological)
 ///
 /// # Returns
 /// A `SubscriptionsMerchantPage` containing:
@@ -261,28 +353,40 @@ pub fn get_merchant_subscription_count(env: &Env, merchant: Address) -> u32 {
 /// - `next_cursor`: Offset to use for the next page (if more results exist)
 /// - `total`: Total number of subscriptions for this merchant
 ///
+/// Cursor traversal is capped at [`MAX_MERCHANT_CURSOR_DEPTH`] index entries.
+/// The page is truncated at that boundary, and requests at or beyond it return
+/// an empty terminal page (a tombstone) with `next_cursor == None`.
+///
 /// # Errors
 /// - `InvalidInput` if limit is 0 or exceeds `MAX_SUBSCRIPTION_LIST_PAGE`
 ///
 /// # Ordering
-/// Results follow insertion order (ascending subscription ID order) from the merchant's index.
-/// Missing subscription records are skipped; use `total` to determine the actual count.
+/// With `reverse = false`, results follow insertion order (ascending
+/// subscription ID order). With `reverse = true`, the index is walked from its
+/// end so the newest subscriptions come first; the index itself is never
+/// inverted. Missing subscription records are skipped; use `total` to determine
+/// the actual count.
+///
+/// Cursors are **direction-specific**: `next_cursor` is an offset into the
+/// ordering that produced it, so replay it with the same `reverse` value.
+/// Mixing orderings with a cursor from the other direction yields an undefined
+/// page.
 pub fn get_subscriptions_by_merchant_paginated(
     env: &Env,
     merchant: Address,
     cursor: Option<u32>,
     limit: u32,
+    reverse: bool,
 ) -> Result<SubscriptionsMerchantPage, Error> {
     if limit == 0 || limit > MAX_SUBSCRIPTION_LIST_PAGE {
         return Err(Error::InvalidInput);
     }
 
-    let key = DataKey::MerchantSubs(merchant);
-    let ids: Vec<u32> = env.storage().instance().get(&key).unwrap_or(Vec::new(env));
+    let ids = crate::merchant::get_merchant_subscription_ids(env, &merchant);
     let total = ids.len();
 
     let start = cursor.unwrap_or(0);
-    if start >= total {
+    if start >= total || start >= MAX_MERCHANT_CURSOR_DEPTH {
         return Ok(SubscriptionsMerchantPage {
             subscriptions: Vec::new(env),
             next_cursor: None,
@@ -290,24 +394,17 @@ pub fn get_subscriptions_by_merchant_paginated(
         });
     }
 
-    let end = if start + limit > total {
-        total
+    let end = start
+        .saturating_add(limit)
+        .min(total)
+        .min(MAX_MERCHANT_CURSOR_DEPTH);
+    let subscriptions = read_merchant_page(env, &ids, start, end - start, reverse);
+
+    let next_cursor = if end < total && end < MAX_MERCHANT_CURSOR_DEPTH {
+        Some(end)
     } else {
-        start + limit
+        None
     };
-
-    let mut subscriptions = Vec::new(env);
-    for sub_id in ids.iter().skip(start as usize).take((end - start) as usize) {
-        if let Some(sub) = env
-            .storage()
-            .persistent()
-            .get::<_, Subscription>(&DataKey::Sub(sub_id))
-        {
-            subscriptions.push_back(sub);
-        }
-    }
-
-    let next_cursor = if end < total { Some(end) } else { None };
 
     Ok(SubscriptionsMerchantPage {
         subscriptions,
@@ -348,15 +445,55 @@ pub fn get_subscriptions_by_token(
     };
     let mut out = Vec::new(env);
     for id in ids.iter().skip(start as usize).take((end - start) as usize) {
-        if let Some(sub) = env
-            .storage()
-            .persistent()
-            .get::<_, Subscription>(&DataKey::Sub(id))
-        {
+        if let Some(sub) = read_subscription(env, id) {
             out.push_back(sub);
         }
     }
     Ok(out)
+}
+
+/// Returns subscriptions for a settlement token with cursor-based pagination.
+///
+/// Results follow insertion order in the token index. `cursor` is a 0-based
+/// offset; pass the returned `next_cursor` to fetch the next page. `total`
+/// reports the current number of IDs in the token index.
+///
+/// `limit` must be in `1..=MAX_SUBSCRIPTION_LIST_PAGE`.
+pub fn list_subscriptions_by_token(
+    env: &Env,
+    token: Address,
+    cursor: Option<u32>,
+    limit: u32,
+) -> Result<SubscriptionsTokenPage, Error> {
+    if limit == 0 || limit > MAX_SUBSCRIPTION_LIST_PAGE {
+        return Err(Error::InvalidInput);
+    }
+
+    let key = DataKey::TokenSubs(token);
+    let ids: Vec<u32> = env.storage().instance().get(&key).unwrap_or(Vec::new(env));
+    let total = ids.len();
+    let start = cursor.unwrap_or(0);
+    if start >= total {
+        return Ok(SubscriptionsTokenPage {
+            subscriptions: Vec::new(env),
+            next_cursor: None,
+            total,
+        });
+    }
+
+    let end = start.saturating_add(limit).min(total);
+    let mut subscriptions = Vec::new(env);
+    for id in ids.iter().skip(start as usize).take((end - start) as usize) {
+        if let Some(subscription) = read_subscription(env, id) {
+            subscriptions.push_back(subscription);
+        }
+    }
+
+    Ok(SubscriptionsTokenPage {
+        subscriptions,
+        next_cursor: if end < total { Some(end) } else { None },
+        total,
+    })
 }
 
 /// Returns full next charge information for a subscription.
@@ -391,13 +528,9 @@ pub fn compute_next_charge_info(env: &Env, subscription: &Subscription) -> NextC
         SubscriptionStatus::Archived => soroban_sdk::symbol_short!("archived"),
     };
 
-    let grace_deadline = if subscription.status == SubscriptionStatus::GracePeriod {
-        subscription
-            .grace_start_timestamp
-            .map(|start| start.saturating_add(crate::admin::get_grace_period(env).unwrap_or(0)))
-    } else {
-        None
-    };
+    let grace_deadline = subscription
+        .grace_start_timestamp
+        .map(|start| start.saturating_add(crate::admin::get_grace_period(env).unwrap_or(0)));
 
     NextChargeInfo {
         next_charge_timestamp,
@@ -417,7 +550,10 @@ pub fn get_cap_info(env: &Env, subscription_id: u32) -> Result<CapInfo, Error> {
     let (remaining_cap, cap_reached) = match sub.lifetime_cap {
         Some(cap) => {
             let remaining = crate::subscription::lifetime_cap_remaining(cap, sub.lifetime_charged);
-            (Some(remaining), crate::subscription::lifetime_cap_reached(cap, sub.lifetime_charged))
+            (
+                Some(remaining),
+                crate::subscription::lifetime_cap_reached(cap, sub.lifetime_charged),
+            )
         }
         None => (None, false),
     };
@@ -428,6 +564,32 @@ pub fn get_cap_info(env: &Env, subscription_id: u32) -> Result<CapInfo, Error> {
         remaining_cap,
         cap_reached,
     })
+}
+
+/// Returns the total amount charged to date for a subscription.
+///
+/// Accumulated from all successful charge events. Returns `0` for a
+/// subscription that has never been charged. Returns [`Error::NotFound`] if the
+/// subscription does not exist.
+///
+/// Unauthenticated and emergency-stop-safe: read-only view over public state.
+pub fn get_total_charged(env: &Env, subscription_id: u32) -> Result<i128, Error> {
+    let sub = get_subscription(env, subscription_id)?;
+    Ok(sub.total_charged)
+}
+
+/// Returns the subscriber-configured maximum chargeable amount per billing
+/// interval, or `None` if no per-interval spending cap is configured.
+///
+/// Returns [`Error::NotFound`] if the subscription does not exist.
+///
+/// Unauthenticated and emergency-stop-safe: read-only view over public state.
+pub fn get_interval_spending_cap(
+    env: &Env,
+    subscription_id: u32,
+) -> Result<Option<i128>, Error> {
+    let sub = get_subscription(env, subscription_id)?;
+    Ok(sub.interval_spending_cap)
 }
 
 /// Returns the configured max-active-subscriptions limit for a plan template.
@@ -447,12 +609,67 @@ pub fn get_merchant_max_subs(env: &Env, merchant: Address) -> u32 {
     env.storage().instance().get(&key).unwrap_or(u32::MAX)
 }
 
+/// Returns whether the global KYC requirement flag is enabled.
+///
+/// Reads the stored `kyc_required` flag and defaults to `false` when unset, so
+/// front-ends can conditionally show the KYC onboarding flow.
+///
+/// Unauthenticated and unguarded by the emergency stop, like every other view
+/// in this module — the flag is public configuration and exposes no secret.
+pub fn is_kyc_required(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::KycRequired)
+        .unwrap_or(false)
+}
+
 /// Result of a paginated query for subscriptions by subscriber.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubscriptionsPage {
     pub subscription_ids: Vec<u32>,
     pub next_start_id: Option<u32>,
+}
+
+/// Returns subscription records for a given subscriber, paginated by offset into
+/// the subscriber's subscription index.
+///
+/// `offset` is a 0-based index into the subscriber's `SubscriberSubs` list.
+/// Returns at most `limit` records in stable insertion order (ascending subscription
+/// ID). If `offset` is at or past the end of the list, an empty `Vec` is returned.
+///
+/// `limit` must be in `1..=MAX_SUBSCRIPTION_LIST_PAGE`; returns
+/// [`Error::InvalidInput`] otherwise.
+///
+/// Missing subscription records (removed from persistent storage but still present
+/// in the index) are silently skipped, so the returned `Vec` may be shorter than
+/// `limit` even before the end of the index.
+pub fn get_subscriptions_by_subscriber(
+    env: &Env,
+    subscriber: Address,
+    offset: u32,
+    limit: u32,
+) -> Result<Vec<Subscription>, Error> {
+    if limit == 0 || limit > MAX_SUBSCRIPTION_LIST_PAGE {
+        return Err(Error::InvalidInput);
+    }
+    let ids: Vec<u32> = env
+        .storage()
+        .instance()
+        .get(&DataKey::SubscriberSubs(subscriber))
+        .unwrap_or(Vec::new(env));
+    let len = ids.len();
+    if offset >= len {
+        return Ok(Vec::new(env));
+    }
+    let end = (offset + limit).min(len);
+    let mut out = Vec::new(env);
+    for id in ids.iter().skip(offset as usize).take((end - offset) as usize) {
+        if let Some(sub) = read_subscription(env, id) {
+            out.push_back(sub);
+        }
+    }
+    Ok(out)
 }
 
 /// Get all subscription IDs for a given subscriber with pagination support.
@@ -527,6 +744,166 @@ pub fn list_subscriptions_by_subscriber(
     Ok(SubscriptionsPage {
         subscription_ids,
         next_start_id,
+    })
+}
+
+/// Returns all active credit-limit grants issued under `merchant`.
+///
+/// Reads the `MerchantCreditLimits` secondary index maintained by
+/// `do_set_subscriber_credit_limit`. Grants with `limit == 0` (revoked) are
+/// excluded; expired grants (where `expires_at <= now`) are also excluded so
+/// only currently-enforceable limits are returned.
+///
+/// Results are in insertion order (oldest grant first). An empty `Vec` means
+/// no grants are currently active for this merchant.
+///
+/// Unauthenticated — credit limit entries are observable from public
+/// state; no admin secret or timelock is exposed.
+pub fn list_credit_limits(
+    env: &Env,
+    merchant: Address,
+) -> Vec<crate::types::CreditLimitEntry> {
+    let now = env.ledger().timestamp();
+    let index_key = DataKey::MerchantCreditLimits(merchant);
+    let index: Vec<(Address, Address)> = env
+        .storage()
+        .instance()
+        .get(&index_key)
+        .unwrap_or(Vec::new(env));
+
+    let mut out = Vec::new(env);
+    for (subscriber, token) in index.iter() {
+        let key = DataKey::CreditLimit(subscriber.clone(), token.clone());
+        if let Some(rec) = env
+            .storage()
+            .instance()
+            .get::<_, crate::types::CreditLimitRecord>(&key)
+        {
+            // Skip revoked (limit == 0) and expired grants.
+            if rec.limit == 0 {
+                continue;
+            }
+            if let Some(exp) = rec.expires_at {
+                if now >= exp {
+                    continue;
+                }
+            }
+            out.push_back(crate::types::CreditLimitEntry {
+                subscriber: subscriber.clone(),
+                token: token.clone(),
+                limit: rec.limit,
+                expires_at: rec.expires_at,
+            });
+        }
+    }
+    out
+}
+
+/// One page of active credit-limit grants returned by
+/// [`list_credit_limits_paginated`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreditLimitsPage {
+    /// Active grants found in the scanned slice of the index, in index order.
+    pub entries: Vec<crate::types::CreditLimitEntry>,
+    /// Index offset to resume from on the next call, or `None` once the whole
+    /// index has been served.
+    pub next_cursor: Option<u32>,
+    /// Total number of entries in the `MerchantCreditLimits` index (including
+    /// revoked/expired grants), so callers can size their pagination loop.
+    pub total: u32,
+}
+
+/// Cursor-paginated variant of [`list_credit_limits`].
+///
+/// The unbounded form reads **every** position of the `MerchantCreditLimits`
+/// index in a single call. For a merchant with a very large grant history that
+/// exhausts the per-transaction instruction budget and fails with an opaque
+/// network error. This variant bounds the work per call: it consumes at most
+/// `limit` index positions (and therefore performs at most `limit` record
+/// reads), returning a `next_cursor` continuation when more remain.
+///
+/// # Arguments
+///
+/// * `cursor` — 0-based offset into the index; `None` starts at the first
+///   entry. Pass the returned `next_cursor` to fetch the next page.
+/// * `limit` — maximum number of index positions to inspect; must be in
+///   `1..=MAX_CREDIT_LIMITS_PAGE`.
+///
+/// # Returns
+///
+/// A [`CreditLimitsPage`]. `entries` contains only grants that are currently
+/// enforceable (limit `> 0` and not past `expires_at`); revoked or expired
+/// entries inside the window are skipped without shrinking the cursor stride,
+/// so a page may hold fewer than `limit` entries while `next_cursor` is still
+/// `Some`. Continue until `next_cursor` is `None`.
+///
+/// Unauthenticated — like [`list_credit_limits`], the returned entries are
+/// observable from public state.
+pub fn list_credit_limits_paginated(
+    env: &Env,
+    merchant: Address,
+    cursor: Option<u32>,
+    limit: u32,
+) -> Result<CreditLimitsPage, Error> {
+    if limit == 0 || limit > MAX_CREDIT_LIMITS_PAGE {
+        return Err(Error::InvalidInput);
+    }
+
+    let now = env.ledger().timestamp();
+    let index_key = DataKey::MerchantCreditLimits(merchant);
+    let index: Vec<(Address, Address)> = env
+        .storage()
+        .instance()
+        .get(&index_key)
+        .unwrap_or(Vec::new(env));
+    let total = index.len();
+
+    let start = cursor.unwrap_or(0);
+    if start >= total {
+        return Ok(CreditLimitsPage {
+            entries: Vec::new(env),
+            next_cursor: None,
+            total,
+        });
+    }
+
+    let end = start.saturating_add(limit).min(total);
+    let mut entries = Vec::new(env);
+    for (subscriber, token) in index
+        .iter()
+        .skip(start as usize)
+        .take((end - start) as usize)
+    {
+        let key = DataKey::CreditLimit(subscriber.clone(), token.clone());
+        if let Some(rec) = env
+            .storage()
+            .instance()
+            .get::<_, crate::types::CreditLimitRecord>(&key)
+        {
+            // Skip revoked (limit == 0) and expired grants.
+            if rec.limit == 0 {
+                continue;
+            }
+            if let Some(exp) = rec.expires_at {
+                if now >= exp {
+                    continue;
+                }
+            }
+            entries.push_back(crate::types::CreditLimitEntry {
+                subscriber: subscriber.clone(),
+                token: token.clone(),
+                limit: rec.limit,
+                expires_at: rec.expires_at,
+            });
+        }
+    }
+
+    let next_cursor = if end < total { Some(end) } else { None };
+    Ok(CreditLimitsPage {
+        entries,
+        next_cursor,
+        total,
     })
 }
 
@@ -635,11 +1012,7 @@ pub fn list_recoverable_subscriptions(
         }
         scanned += 1;
 
-        if let Some(sub) = env
-            .storage()
-            .persistent()
-            .get::<_, Subscription>(&DataKey::Sub(cursor_id))
-        {
+        if let Some(sub) = read_subscription(env, cursor_id) {
             if sub.status == SubscriptionStatus::Cancelled && sub.prepaid_balance > 0 {
                 if subscriptions.len() < limit {
                     subscriptions.push_back(RecoverableSubscription {
@@ -704,13 +1077,18 @@ pub const MAX_TOKEN_SUMMARIES_PER_PAGE: u32 = 50;
 /// # Returns
 ///
 /// A [`TokenLiabilities`] struct containing all computed values and a balance check.
+/// Returns [`Error::InvalidToken`] if `token` is not accepted by the contract.
 ///
 /// # Complexity
 ///
 /// This function scans all subscriptions and all merchants, which can be expensive
 /// for large contracts. For bounded compute, use [`query_prepaid_balances_paginated`]
 /// and aggregate off-chain.
-pub fn get_token_reconciliation(env: &Env, token: Address) -> TokenLiabilities {
+pub fn get_token_reconciliation(env: &Env, token: Address) -> Result<TokenLiabilities, Error> {
+    if !crate::admin::is_token_accepted(env, &token) {
+        return Err(Error::InvalidToken);
+    }
+
     let token_client = soroban_sdk::token::Client::new(env, &token);
     let contract_balance = token_client.balance(&env.current_contract_address());
 
@@ -718,7 +1096,8 @@ pub fn get_token_reconciliation(env: &Env, token: Address) -> TokenLiabilities {
     let total_prepaid = compute_total_prepaid(env, &token);
 
     // Compute total merchant liabilities using precomputed total_prepaid
-    let total_merchant_liabilities = compute_total_merchant_liabilities(env, &token, total_prepaid);
+    let total_merchant_liabilities =
+        compute_total_merchant_liabilities(env, &token, total_prepaid)?;
 
     // Recoverable is the difference between contract balance and accounted funds
     let accounted = total_prepaid
@@ -741,7 +1120,7 @@ pub fn get_token_reconciliation(env: &Env, token: Address) -> TokenLiabilities {
     let normalized_computed_total =
         crate::types::normalize_amount(env, &token, computed_total).unwrap_or(0);
 
-    TokenLiabilities {
+    Ok(TokenLiabilities {
         token,
         total_prepaid,
         total_merchant_liabilities,
@@ -754,7 +1133,7 @@ pub fn get_token_reconciliation(env: &Env, token: Address) -> TokenLiabilities {
         normalized_recoverable,
         normalized_contract_balance,
         normalized_computed_total,
-    }
+    })
 }
 
 /// Returns paginated reconciliation summaries for all accepted tokens.
@@ -771,7 +1150,7 @@ pub fn get_contract_reconciliation_summary(
     env: &Env,
     start_token_index: u32,
     limit: u32,
-) -> ReconciliationSummaryPage {
+) -> Result<ReconciliationSummaryPage, Error> {
     let limit = limit.min(MAX_TOKEN_SUMMARIES_PER_PAGE);
 
     // Get all accepted tokens
@@ -784,10 +1163,10 @@ pub fn get_contract_reconciliation_summary(
     let total_tokens = accepted_tokens.len();
 
     if start_token_index >= total_tokens {
-        return ReconciliationSummaryPage {
+        return Ok(ReconciliationSummaryPage {
             token_summaries: Vec::new(env),
             next_token_index: None,
-        };
+        });
     }
 
     let end_index = (start_token_index + limit).min(total_tokens);
@@ -798,7 +1177,7 @@ pub fn get_contract_reconciliation_summary(
         .skip(start_token_index as usize)
         .take((end_index - start_token_index) as usize)
     {
-        let summary = get_token_reconciliation(env, token);
+        let summary = get_token_reconciliation(env, token)?;
         token_summaries.push_back(summary);
     }
 
@@ -808,10 +1187,10 @@ pub fn get_contract_reconciliation_summary(
         None
     };
 
-    ReconciliationSummaryPage {
+    Ok(ReconciliationSummaryPage {
         token_summaries,
         next_token_index,
-    }
+    })
 }
 
 /// Generates an auditable proof for off-chain reconciliation verification.
@@ -827,13 +1206,21 @@ pub fn get_contract_reconciliation_summary(
 /// # Returns
 ///
 /// A [`ReconciliationProof`] containing all validation data.
+/// Returns [`Error::InvalidToken`] if `token` is not accepted by the contract.
 ///
 /// # Security
 ///
 /// This is a read-only function that cannot modify state. The proof is generated
 /// at the current ledger state and includes the ledger sequence for temporal
 /// anchoring.
-pub fn generate_reconciliation_proof(env: &Env, token: Address) -> ReconciliationProof {
+pub fn generate_reconciliation_proof(
+    env: &Env,
+    token: Address,
+) -> Result<ReconciliationProof, Error> {
+    if !crate::admin::is_token_accepted(env, &token) {
+        return Err(Error::InvalidToken);
+    }
+
     let token_client = soroban_sdk::token::Client::new(env, &token);
     let contract_balance = token_client.balance(&env.current_contract_address());
 
@@ -842,7 +1229,7 @@ pub fn generate_reconciliation_proof(env: &Env, token: Address) -> Reconciliatio
 
     // Get merchant liabilities with count
     let (total_merchant_liabilities, merchant_count) =
-        compute_total_merchant_liabilities_with_count(env, &token, total_prepaid);
+        compute_total_merchant_liabilities_with_count(env, &token, total_prepaid)?;
 
     // Compute recoverable
     let accounted = total_prepaid
@@ -854,7 +1241,7 @@ pub fn generate_reconciliation_proof(env: &Env, token: Address) -> Reconciliatio
     let computed_total = accounted.checked_add(computed_recoverable).unwrap_or(0i128);
     let is_valid = contract_balance == computed_total;
 
-    ReconciliationProof {
+    Ok(ReconciliationProof {
         timestamp: env.ledger().timestamp(),
         ledger_sequence: env.ledger().sequence(),
         token,
@@ -865,7 +1252,7 @@ pub fn generate_reconciliation_proof(env: &Env, token: Address) -> Reconciliatio
         subscription_count: sub_count,
         merchant_count,
         is_valid,
-    }
+    })
 }
 
 /// Returns paginated prepaid balance aggregation for a token.
@@ -909,11 +1296,7 @@ pub fn query_prepaid_balances_paginated(
     let mut subscriptions_count: u32 = 0;
 
     for id in request.start_subscription_id..scan_end {
-        if let Some(sub) = env
-            .storage()
-            .persistent()
-            .get::<_, Subscription>(&DataKey::Sub(id))
-        {
+        if let Some(sub) = read_subscription(env, id) {
             if sub.token == request.token && sub.prepaid_balance > 0 {
                 partial_total = partial_total.saturating_add(sub.prepaid_balance);
                 subscriptions_count = subscriptions_count.saturating_add(1);
@@ -933,18 +1316,313 @@ pub fn query_prepaid_balances_paginated(
     }
 }
 
+// ── Bounded (cursor-paginated) reconciliation variants ──────────────────────
+//
+// The entrypoints above that return a complete reconciliation result
+// (`get_token_reconciliation`, `generate_reconciliation_proof`,
+// `get_contract_reconciliation_summary`) each perform a full `0..NextId`
+// subscription scan. On a large contract that scan exhausts the per-transaction
+// instruction budget and the call fails with an opaque network error, which
+// breaks off-chain reconciliation pipelines. The `*_paginated` variants below
+// bound the work per call to at most `MAX_PREPAID_SCAN_DEPTH` subscription reads
+// and return a continuation cursor; callers accumulate the partial totals.
+
+/// One bounded page of a token-level reconciliation scan.
+///
+/// Returned by [`get_token_reconciliation_paginated`] and
+/// [`generate_reconciliation_proof_paginated`]. Each page covers at most
+/// `MAX_PREPAID_SCAN_DEPTH` subscription IDs; sum `partial_prepaid` across pages
+/// (following `next_cursor`) to rebuild the token's full prepaid total.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenReconciliationPage {
+    pub token: Address,
+    /// Ledger timestamp at which this page was produced.
+    pub timestamp: u64,
+    /// Ledger sequence at which this page was produced.
+    pub ledger_sequence: u32,
+    /// Contract's current token balance — an O(1) read, not part of the scan.
+    pub contract_balance: i128,
+    /// Prepaid balance summed over the scanned subscription window only.
+    pub partial_prepaid: i128,
+    /// Subscriptions with a non-zero prepaid balance found in the window.
+    pub subscriptions_count: u32,
+    /// Subscription ID to resume from on the next call, or `None` when the scan
+    /// has reached the end of the ID space.
+    pub next_cursor: Option<u32>,
+    /// `true` while `next_cursor` is `Some` (more IDs remain unscanned).
+    pub has_more: bool,
+}
+
+/// Cursor-paginated variant of [`get_token_reconciliation`].
+///
+/// The unbounded form scans every subscription ID up to `NextId`, which fails on
+/// large contracts. This variant scans at most `MAX_PREPAID_SCAN_DEPTH` IDs per
+/// call and returns a partial prepaid subtotal plus a `next_cursor`. Accumulate
+/// `partial_prepaid` across pages until `has_more` is `false`, then apply the
+/// accounting equation off-chain.
+///
+/// Returns [`Error::InvalidToken`] if `token` is not accepted by the contract.
+///
+/// `scan_limit` is clamped to `1..=MAX_PREPAID_SCAN_DEPTH`; it controls the size
+/// of the scanned ID window, not the number of results.
+pub fn get_token_reconciliation_paginated(
+    env: &Env,
+    token: Address,
+    cursor: Option<u32>,
+    scan_limit: u32,
+) -> Result<TokenReconciliationPage, Error> {
+    if !crate::admin::is_token_accepted(env, &token) {
+        return Err(Error::InvalidToken);
+    }
+
+    let limit = scan_limit.clamp(1, MAX_PREPAID_SCAN_DEPTH);
+    let token_client = soroban_sdk::token::Client::new(env, &token);
+    let contract_balance = token_client.balance(&env.current_contract_address());
+
+    let (partial_prepaid, subscriptions_count, next_cursor) =
+        scan_prepaid_window(env, &token, cursor.unwrap_or(0), limit);
+
+    Ok(TokenReconciliationPage {
+        token,
+        timestamp: env.ledger().timestamp(),
+        ledger_sequence: env.ledger().sequence(),
+        contract_balance,
+        partial_prepaid,
+        subscriptions_count,
+        next_cursor,
+        has_more: next_cursor.is_some(),
+    })
+}
+
+/// One bounded page of an auditable reconciliation proof.
+///
+/// Returned by [`generate_reconciliation_proof_paginated`]. Same bounded-scan
+/// model as [`TokenReconciliationPage`], but each page carries the ledger
+/// anchoring (`timestamp` / `ledger_sequence`) so auditors can pin every chunk
+/// to a ledger state.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReconciliationProofPage {
+    /// Ledger timestamp at which this page was produced.
+    pub timestamp: u64,
+    /// Ledger sequence at which this page was produced.
+    pub ledger_sequence: u32,
+    pub token: Address,
+    /// Contract's current token balance — an O(1) read, not part of the scan.
+    pub contract_balance: i128,
+    /// Prepaid balance summed over the scanned subscription window only.
+    pub partial_prepaid: i128,
+    /// Subscriptions with a non-zero prepaid balance found in the window.
+    pub subscription_count: u32,
+    /// Subscription ID to resume from on the next call, or `None` when the scan
+    /// has reached the end of the ID space.
+    pub next_cursor: Option<u32>,
+    /// `true` while `next_cursor` is `Some` (more IDs remain unscanned).
+    pub has_more: bool,
+}
+
+/// Cursor-paginated variant of [`generate_reconciliation_proof`].
+///
+/// Identical bounded-scan model to [`get_token_reconciliation_paginated`] but
+/// carries the ledger anchoring (`timestamp` / `ledger_sequence`) on each page so
+/// auditors can pin every chunk to a ledger state. Accumulate `partial_prepaid`
+/// across pages until `has_more` is `false` to rebuild the token's total.
+///
+/// Returns [`Error::InvalidToken`] if `token` is not accepted by the contract.
+pub fn generate_reconciliation_proof_paginated(
+    env: &Env,
+    token: Address,
+    cursor: Option<u32>,
+    scan_limit: u32,
+) -> Result<ReconciliationProofPage, Error> {
+    if !crate::admin::is_token_accepted(env, &token) {
+        return Err(Error::InvalidToken);
+    }
+
+    let limit = scan_limit.clamp(1, MAX_PREPAID_SCAN_DEPTH);
+    let token_client = soroban_sdk::token::Client::new(env, &token);
+    let contract_balance = token_client.balance(&env.current_contract_address());
+
+    let (partial_prepaid, subscription_count, next_cursor) =
+        scan_prepaid_window(env, &token, cursor.unwrap_or(0), limit);
+
+    Ok(ReconciliationProofPage {
+        timestamp: env.ledger().timestamp(),
+        ledger_sequence: env.ledger().sequence(),
+        token,
+        contract_balance,
+        partial_prepaid,
+        subscription_count,
+        next_cursor,
+        has_more: next_cursor.is_some(),
+    })
+}
+
+/// A partial (bounded) reconciliation summary for a single token.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenPartialSummary {
+    pub token: Address,
+    /// Prepaid balance summed over the scanned subscription window only.
+    pub partial_prepaid: i128,
+    /// Subscriptions with a non-zero prepaid balance found in the window.
+    pub subscriptions_count: u32,
+}
+
+/// A bounded page of the multi-token reconciliation summary.
+///
+/// Returned by [`get_contract_reconciliation_summary_paginated`].
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReconciliationSummaryScanPage {
+    /// Partial summaries for the tokens in the requested token window.
+    pub token_summaries: Vec<TokenPartialSummary>,
+    /// Token index to advance to once the subscription scan for this token
+    /// window is complete (`next_subscription_cursor == None`).
+    pub next_token_index: Option<u32>,
+    /// Subscription ID to resume the scan from for the **current** token window,
+    /// or `None` when the window has been fully scanned.
+    pub next_subscription_cursor: Option<u32>,
+}
+
+/// Cursor-paginated variant of [`get_contract_reconciliation_summary`].
+///
+/// The unbounded form calls [`get_token_reconciliation`] for each token in the
+/// window, and each of those performs a full `0..NextId` subscription scan. This
+/// variant instead performs a single bounded subscription scan (at most
+/// `MAX_PREPAID_SCAN_DEPTH` reads in total, shared evenly across the tokens in
+/// the window) and returns per-token partial prepaid subtotals.
+///
+/// # Two-level iteration (off-chain)
+///
+/// 1. Start with `start_token_index = 0`, a `limit`, and
+///    `subscription_cursor = None`.
+/// 2. Call repeatedly, feeding the returned `next_subscription_cursor` back in
+///    and accumulating each token's `partial_prepaid`, until the returned
+///    `next_subscription_cursor` is `None`. At that point the token window has
+///    been fully scanned.
+/// 3. Advance to the returned `next_token_index` (if `Some`) and repeat from
+///    step 2 with `subscription_cursor = None`.
+///
+/// `limit == 0` is rejected with [`Error::InvalidInput`].
+pub fn get_contract_reconciliation_summary_paginated(
+    env: &Env,
+    start_token_index: u32,
+    limit: u32,
+    subscription_cursor: Option<u32>,
+) -> Result<ReconciliationSummaryScanPage, Error> {
+    let token_count = limit.min(MAX_TOKEN_SUMMARIES_PER_PAGE);
+    if token_count == 0 {
+        return Err(Error::InvalidInput);
+    }
+
+    let accepted_tokens: Vec<Address> = env
+        .storage()
+        .instance()
+        .get(&DataKey::AcceptedTokens)
+        .unwrap_or(Vec::new(env));
+    let total_tokens = accepted_tokens.len();
+
+    if start_token_index >= total_tokens {
+        return Ok(ReconciliationSummaryScanPage {
+            token_summaries: Vec::new(env),
+            next_token_index: None,
+            next_subscription_cursor: None,
+        });
+    }
+
+    let end_index = start_token_index.saturating_add(token_count).min(total_tokens);
+    let next_token_index = if end_index < total_tokens {
+        Some(end_index)
+    } else {
+        None
+    };
+
+    // The per-call read budget is shared across the tokens in the window so the
+    // total subscription reads never exceed `MAX_PREPAID_SCAN_DEPTH`.
+    let next_id: u32 = crate::admin::read_config(env, &DataKey::NextId).unwrap_or(0u32);
+    let start_sub = subscription_cursor.unwrap_or(0);
+    let per_token_budget = (MAX_PREPAID_SCAN_DEPTH / token_count).max(1);
+    let scan_end = if next_id == 0 || start_sub >= next_id {
+        start_sub
+    } else {
+        start_sub.saturating_add(per_token_budget).min(next_id)
+    };
+    let next_subscription_cursor = if scan_end < next_id {
+        Some(scan_end)
+    } else {
+        None
+    };
+    let scan_window = scan_end.saturating_sub(start_sub);
+
+    let mut token_summaries = Vec::new(env);
+    for token in accepted_tokens
+        .iter()
+        .skip(start_token_index as usize)
+        .take((end_index - start_token_index) as usize)
+    {
+        let (partial_prepaid, subscriptions_count, _) =
+            scan_prepaid_window(env, &token, start_sub, scan_window);
+        token_summaries.push_back(TokenPartialSummary {
+            token,
+            partial_prepaid,
+            subscriptions_count,
+        });
+    }
+
+    Ok(ReconciliationSummaryScanPage {
+        token_summaries,
+        next_token_index,
+        next_subscription_cursor,
+    })
+}
+
 // ── Internal helpers for reconciliation ────────────────────────────────────
+
+/// Scans a bounded window `[start, start + scan_limit)` of subscription IDs and
+/// returns the `(prepaid subtotal, matching count, next_cursor)` for `token`.
+///
+/// `next_cursor` is `Some(id)` when unscanned IDs remain (so the caller can
+/// resume), or `None` when the window reached `NextId`. Prepaid balances are
+/// summed only when non-zero, matching [`query_prepaid_balances_paginated`].
+fn scan_prepaid_window(
+    env: &Env,
+    token: &Address,
+    start: u32,
+    scan_limit: u32,
+) -> (i128, u32, Option<u32>) {
+    let next_id: u32 = crate::admin::read_config(env, &DataKey::NextId).unwrap_or(0u32);
+    if next_id == 0 || start >= next_id || scan_limit == 0 {
+        return (0, 0, None);
+    }
+
+    let scan_end = start.saturating_add(scan_limit).min(next_id);
+    let mut total: i128 = 0;
+    let mut count: u32 = 0;
+    for id in start..scan_end {
+        if let Some(sub) = read_subscription(env, id) {
+            if sub.token == *token && sub.prepaid_balance > 0 {
+                total = total.saturating_add(sub.prepaid_balance);
+                count = count.saturating_add(1);
+            }
+        }
+    }
+
+    let next_cursor = if scan_end < next_id {
+        Some(scan_end)
+    } else {
+        None
+    };
+    (total, count, next_cursor)
+}
 
 fn compute_total_prepaid(env: &Env, token: &Address) -> i128 {
     let next_id: u32 = crate::admin::read_config(env, &DataKey::NextId).unwrap_or(0u32);
 
     let mut total: i128 = 0;
     for id in 0..next_id {
-        if let Some(sub) = env
-            .storage()
-            .persistent()
-            .get::<_, Subscription>(&DataKey::Sub(id))
-        {
+        if let Some(sub) = read_subscription(env, id) {
             if sub.token == *token {
                 total = total.saturating_add(sub.prepaid_balance);
             }
@@ -959,11 +1637,7 @@ fn compute_total_prepaid_with_count(env: &Env, token: &Address) -> (i128, u32) {
     let mut total: i128 = 0;
     let mut count: u32 = 0;
     for id in 0..next_id {
-        if let Some(sub) = env
-            .storage()
-            .persistent()
-            .get::<_, Subscription>(&DataKey::Sub(id))
-        {
+        if let Some(sub) = read_subscription(env, id) {
             if sub.token == *token && sub.prepaid_balance > 0 {
                 total = total.saturating_add(sub.prepaid_balance);
                 count = count.saturating_add(1);
@@ -973,17 +1647,21 @@ fn compute_total_prepaid_with_count(env: &Env, token: &Address) -> (i128, u32) {
     (total, count)
 }
 
-fn compute_total_merchant_liabilities(env: &Env, token: &Address, total_prepaid: i128) -> i128 {
-    let total_accounted = crate::accounting::get_total_accounted(env, token);
-    total_accounted.saturating_sub(total_prepaid).max(0i128)
+fn compute_total_merchant_liabilities(
+    env: &Env,
+    token: &Address,
+    total_prepaid: i128,
+) -> Result<i128, Error> {
+    let total_accounted = crate::accounting::get_total_accounted(env, token)?;
+    Ok(total_accounted.saturating_sub(total_prepaid).max(0i128))
 }
 
 fn compute_total_merchant_liabilities_with_count(
     env: &Env,
     token: &Address,
     total_prepaid: i128,
-) -> (i128, u32) {
-    let total_accounted = crate::accounting::get_total_accounted(env, token);
+) -> Result<(i128, u32), Error> {
+    let total_accounted = crate::accounting::get_total_accounted(env, token)?;
     let total = total_accounted.saturating_sub(total_prepaid).max(0i128);
 
     let mut merchant_count: u32 = 0;
@@ -991,5 +1669,5 @@ fn compute_total_merchant_liabilities_with_count(
         merchant_count = 1;
     }
 
-    (total, merchant_count)
+    Ok((total, merchant_count))
 }

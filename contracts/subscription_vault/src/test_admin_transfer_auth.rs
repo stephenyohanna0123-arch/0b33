@@ -3,8 +3,8 @@
 //! Admin transfer authorization tests.
 //!
 //! This test suite verifies that only the current contract admin can initiate
-//! transfer_admin (rotate_admin). Any non-admin caller must be rejected with
-//! Error::Unauthorized, and the contract state must remain unchanged.
+//! transfer_admin (rotate_admin). The proposed admin must accept in a separate
+//! transaction before the active admin changes.
 //!
 //! Test scenarios:
 //! - Happy path: Admin A can successfully transfer to Admin B
@@ -60,8 +60,10 @@ fn happy_path_admin_a_can_transfer_to_admin_b() {
     // Confirm Admin A is the active admin before the test
     assert_eq!(client.get_admin(), admin_a);
 
-    // Admin A successfully transfers to Admin B
+    // Admin A proposes Admin B; only Admin B can complete the transfer.
     client.rotate_admin(&admin_a, &admin_b, &0u64);
+    assert_eq!(client.get_admin(), admin_a);
+    client.claim_admin_role(&admin_b);
 
     // Verify Admin B is now the active admin
     assert_eq!(client.get_admin(), admin_b);
@@ -104,9 +106,8 @@ fn unauthorized_admin_b_cannot_initiate_transfer() {
     // Assert Admin A remains the current admin after the failed attempt
     assert_eq!(client.get_admin(), admin_a);
 
-    // Assert no pending admin is created (there is no pending admin concept
-    // in this contract - rotation is atomic)
-    assert_eq!(client.get_admin(), admin_a);
+    // Assert no pending admin is created by an unauthorized call.
+    assert!(client.get_admin_proposal().is_none());
 }
 
 #[test]
@@ -245,6 +246,7 @@ fn multiple_unauthorized_transfer_calls_all_fail() {
 
     // Verify that Admin A can still successfully perform a legitimate transfer
     client.rotate_admin(&admin_a, &admin_b, &0u64);
+    client.claim_admin_role(&admin_b);
     assert_eq!(client.get_admin(), admin_b);
 }
 
@@ -311,6 +313,7 @@ fn regression_successful_transfer_still_works() {
 
     // Verify successful transfer still works as expected
     client.rotate_admin(&admin_a, &admin_b, &0u64);
+    client.claim_admin_role(&admin_b);
     assert_eq!(client.get_admin(), admin_b);
 
     // Verify new admin can perform operations

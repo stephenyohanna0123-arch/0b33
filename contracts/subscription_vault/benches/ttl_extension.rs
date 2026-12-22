@@ -14,6 +14,7 @@ fn bench_ttl_extension_cost() {
     let key = DataKey::Sub(1);
     
     let sub = Subscription {
+        schema_version: subscription_vault::types::SUBSCRIPTION_SCHEMA_VERSION,
         subscriber: Address::generate(&env),
         merchant: Address::generate(&env),
         token: Address::generate(&env),

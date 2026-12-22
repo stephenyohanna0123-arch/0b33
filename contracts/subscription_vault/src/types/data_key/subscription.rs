@@ -45,6 +45,8 @@ pub enum DataKeySubscription {
     BillingStatementSequence(u32),
     BillingStatementAggregate(u32),
     MerchantMaxSubs(Address),
+    MaxConsecutiveFailures,
+    KycRequired,
     // Additional subscription‑specific keys can be added here.
 }
 
@@ -92,6 +94,8 @@ impl DataKeySubscription {
             DataKeySubscription::BillingStatementSequence(_) => 43,
             DataKeySubscription::BillingStatementAggregate(_) => 44,
             DataKeySubscription::MerchantMaxSubs(_) => 45,
+            DataKeySubscription::MaxConsecutiveFailures => 46,
+            DataKeySubscription::KycRequired => 47,
         }
     }
 }
@@ -140,6 +144,8 @@ impl From<DataKeySubscription> for super::DataKey {
             DataKeySubscription::BillingStatementSequence(v) => super::DataKey::BillingStatementSequence(v),
             DataKeySubscription::BillingStatementAggregate(v) => super::DataKey::BillingStatementAggregate(v),
             DataKeySubscription::MerchantMaxSubs(v) => super::DataKey::MerchantMaxSubs(v),
+            DataKeySubscription::MaxConsecutiveFailures => super::DataKey::MaxConsecutiveFailures,
+            DataKeySubscription::KycRequired => super::DataKey::KycRequired,
         }
     }
 }

@@ -86,6 +86,7 @@ fn set_operator_stale_admin_after_rotation_rejected() {
     let operator = Address::generate(&te.env);
 
     te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+    te.client.claim_admin_role(&new_admin);
 
     let result = te.client.try_set_operator(&te.admin, &operator);
     assert!(result.is_err(), "old admin should not be able to set operator after rotation");
@@ -737,6 +738,7 @@ fn admin_rotation_preserves_operator() {
 
     te.client.set_operator(&te.admin, &operator);
     te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+    te.client.claim_admin_role(&new_admin);
 
     // Operator should survive admin rotation unchanged.
     assert_eq!(
@@ -758,6 +760,7 @@ fn new_admin_can_replace_operator_after_rotation() {
         li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
     });
     te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+    te.client.claim_admin_role(&new_admin);
     te.env.ledger().with_mut(|li| {
         li.timestamp += crate::admin::CONFIG_COOLDOWN_SECS
     });
@@ -775,6 +778,7 @@ fn old_admin_cannot_change_operator_after_rotation() {
 
     te.client.set_operator(&te.admin, &operator);
     te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+    te.client.claim_admin_role(&new_admin);
 
     let result = te.client.try_set_operator(&te.admin, &another_op);
     assert!(result.is_err(), "old admin should not be able to change operator after rotation");
@@ -788,6 +792,7 @@ fn old_admin_cannot_remove_operator_after_rotation() {
 
     te.client.set_operator(&te.admin, &operator);
     te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+    te.client.claim_admin_role(&new_admin);
 
     let result = te.client.try_remove_operator(&te.admin);
     assert!(result.is_err(), "old admin should not be able to remove operator after rotation");
@@ -807,6 +812,7 @@ fn operator_can_charge_after_admin_rotation() {
     let sub_id = make_funded_subscription(&te, &subscriber, &merchant);
     te.client.set_operator(&te.admin, &operator);
     te.client.rotate_admin(&te.admin, &new_admin, &0u64);
+    te.client.claim_admin_role(&new_admin);
 
     te.jump(INTERVAL + 1);
     let results = te

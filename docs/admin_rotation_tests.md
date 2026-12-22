@@ -8,9 +8,9 @@ This document describes the comprehensive test coverage for the admin rotation f
 
 The admin rotation tests validate:
 
-1. **Secure Transfer**: Only the current admin can rotate to a new admin
-2. **Immediate Revocation**: Previous admins immediately lose all privileges after rotation
-3. **Immediate Grant**: New admins immediately gain all privileges after rotation
+1. **Secure Transfer**: Only the current admin can propose a new admin
+2. **Pending State**: The active admin remains unchanged until the proposal is accepted
+3. **Acceptance**: Only the proposed admin can accept and gain privileges
 4. **Access Control Integrity**: All admin-protected operations respect the current admin
 5. **Subscription Isolation**: Admin changes do not affect user subscriptions
 
@@ -38,8 +38,9 @@ The following operations require administrator authorization:
 - **Coverage**: Basic rotation flow
 - **Expected Behavior**:
   - Old admin can initiate rotation
-  - Admin address updates to new admin
-  - `get_admin()` returns new admin after rotation
+  - Admin address remains unchanged while the proposal is pending
+  - Proposed admin accepts in a second transaction
+  - `get_admin()` returns new admin after acceptance
 
 #### `test_rotate_admin_unauthorized()`
 
@@ -51,16 +52,16 @@ The following operations require administrator authorization:
 
 #### `test_old_admin_loses_access_after_rotation()`
 
-- **Purpose**: Verify old admin cannot perform admin operations after rotation
-- **Coverage**: Immediate privilege revocation
-- **Expected Behavior**: Old admin's `set_min_topup()` call fails after rotation
+- **Purpose**: Verify old admin cannot perform admin operations after acceptance
+- **Coverage**: Privilege revocation on acceptance
+- **Expected Behavior**: Old admin's `set_min_topup()` call fails after acceptance
 - **Security Implication**: Previous admins cannot retain backdoor access
 
 #### `test_new_admin_gains_access_after_rotation()`
 
-- **Purpose**: Verify new admin can perform admin operations immediately
-- **Coverage**: Immediate privilege grant
-- **Expected Behavior**: New admin can successfully call `set_min_topup()` after rotation
+- **Purpose**: Verify new admin can perform admin operations after acceptance
+- **Coverage**: Privilege grant on acceptance
+- **Expected Behavior**: New admin can successfully call `set_min_topup()` after accepting the proposal
 
 #### `test_set_min_topup_unauthorized_before_rotation()`
 
@@ -232,12 +233,13 @@ by `lib.rs`, so `cargo test --all` never compiles them.
 
 ## Security Considerations
 
-### Immediate Revocation
+### Acceptance-Gated Transfer
 
-All tests verify that admin privilege revocation is immediate and cannot be bypassed:
+Tests verify that admin privilege changes require acceptance:
 
-- Previous admins cannot perform any admin operations after rotation
-- No grace period or delayed revocation
+- Previous admins retain privileges while a proposal is pending and lose them
+  after acceptance
+- The new admin cannot perform admin operations before acceptance
 - Authorization checks happen on every admin-protected call
 
 ### Authorization Model
@@ -292,13 +294,13 @@ Admin rotation has no impact on user operations:
 
 ### Interaction with Recovery Mechanism
 
-- Admin rotation immediately transfers recovery privileges
+- Admin rotation transfers recovery privileges only after acceptance
 - Previous admins cannot recover funds after rotation
 - See `docs/recovery.md` for recovery mechanism details
 
 ### Interaction with Min Topup Configuration
 
-- Admin rotation immediately transfers config privileges
+- Admin rotation transfers config privileges only after acceptance
 - Previous admins cannot update min topup after rotation
 - Min topup value persists across rotations
 

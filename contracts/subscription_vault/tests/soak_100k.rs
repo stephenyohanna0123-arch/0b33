@@ -84,6 +84,7 @@ fn subscription_for(
     };
 
     Subscription {
+        schema_version: subscription_vault::types::SUBSCRIPTION_SCHEMA_VERSION,
         subscriber: subscriber.clone(),
         merchant: merchant.clone(),
         token: token.clone(),
@@ -240,6 +241,7 @@ fn soak_100k_query_budget_guardrails() {
                     dataset.dense_merchant.clone(),
                     0,
                     100,
+                    false,
                 )
                 .unwrap()
             })
@@ -260,6 +262,7 @@ fn soak_100k_query_budget_guardrails() {
                     dataset.dense_merchant.clone(),
                     500,
                     100,
+                    false,
                 )
                 .unwrap()
             })
@@ -280,6 +283,7 @@ fn soak_100k_query_budget_guardrails() {
                     dataset.dense_merchant.clone(),
                     900,
                     100,
+                    false,
                 )
                 .unwrap()
             })
@@ -300,6 +304,7 @@ fn soak_100k_query_budget_guardrails() {
                     dataset.single_subscription_merchant.clone(),
                     0,
                     100,
+                    false,
                 )
                 .unwrap()
             })

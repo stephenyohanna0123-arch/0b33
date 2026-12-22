@@ -71,8 +71,10 @@ client.submit_proposal(
 ```
 
 **Execution effect:**
-- `DataKey::Admin` is overwritten with `target`.
-- The previous admin loses all privileges immediately.
+- A pending admin proposal for `target` is created; `DataKey::Admin` remains
+  unchanged until `target` calls `claim_admin_role`.
+- The previous admin retains privileges while the proposal is pending and
+  loses them when the new admin accepts.
 - Guardians are **not** automatically cleared — the new admin inherits the guardian roster.
 
 ### Voting-window guidance

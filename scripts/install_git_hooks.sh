@@ -47,6 +47,29 @@ cd "$REPO_ROOT"
 HOOKS_SOURCE_DIR=".githooks"
 PRE_COMMIT="$HOOKS_SOURCE_DIR/pre-commit"
 
+# ── Verify required Rust toolchain components ────────────────────────────────
+# The pre-commit hook runs `cargo fmt` and `cargo clippy`, so fail fast with an
+# actionable message if the toolchain is missing (applies to --check too).
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "Error: 'cargo' not found on PATH." >&2
+    echo "       Install the Rust toolchain first, e.g.:" >&2
+    echo "         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
+    echo "       Then re-run this script." >&2
+    exit 1
+fi
+
+if ! cargo fmt --version >/dev/null 2>&1; then
+    echo "Error: 'cargo fmt' is not available (rustfmt component missing)." >&2
+    echo "       Install it with: rustup component add rustfmt" >&2
+    exit 1
+fi
+
+if ! cargo clippy --version >/dev/null 2>&1; then
+    echo "Error: 'cargo clippy' is not available (clippy component missing)." >&2
+    echo "       Install it with: rustup component add clippy" >&2
+    exit 1
+fi
+
 # ── Validate the hook source file ────────────────────────────────────────────
 if [ ! -f "$PRE_COMMIT" ]; then
     echo "Error: $PRE_COMMIT not found in the repository." >&2
@@ -122,8 +145,9 @@ echo "✅ Git hooks installed successfully."
 echo ""
 echo "The pre-commit hook will now run automatically on every \`git commit\`."
 echo "It checks:"
-echo "  • cargo fmt --check  (staged .rs files only)"
-echo "  • cargo clippy --all-targets -- -D warnings"
+echo "  • cargo fmt --check  (when Rust files are staged)"
+echo "  • cargo clippy --all-targets -- -D warnings (when Rust files are staged)"
+echo "  • cargo deny check (when Cargo manifests/lockfile or deny.toml are staged)"
 echo ""
 echo "To bypass when needed:   git commit --no-verify"
 echo "To skip via env-var:     SKIP_PRE_COMMIT=1 git commit  (logs a warning)"
